@@ -1,0 +1,143 @@
+pub mod absences;
+pub mod agenda;
+pub mod auth;
+pub mod notations;
+pub mod personal;
+
+use std::future::Future;
+
+use axum::http::{HeaderMap, HeaderValue, Method};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::trace::TraceLayer;
+
+use crate::error::ApiError;
+use crate::state::AppState;
+
+#[derive(Debug, Deserialize)]
+pub struct RefreshQuery {
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Serialize)]
+struct HealthBody {
+    status: &'static str,
+    service: &'static str,
+}
+
+async fn health() -> Json<HealthBody> {
+    Json(HealthBody {
+        status: "ok",
+        service: "api_isen",
+    })
+}
+
+pub fn extract_token(headers: &HeaderMap) -> Result<String, ApiError> {
+    let raw = headers
+        .get("Token")
+        .or_else(|| headers.get("token"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or(ApiError::MissingToken)?;
+
+    Ok(raw.to_string())
+}
+
+/// Runs a per-token cached + mutex-serialized WebAurion fetch so parallel tabs never collide
+/// on JSF ViewState and cached reads return immediately without hitting WebAurion.
+pub async fn cached_token_fetch<T, F, Fut>(
+    state: &AppState,
+    token: &str,
+    cache_suffix: &str,
+    refresh: bool,
+    fetcher: F,
+) -> Result<T, ApiError>
+where
+    T: Serialize + DeserializeOwned,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, ApiError>>,
+{
+    let cache_key = format!("{token}::{cache_suffix}");
+    if !refresh {
+        if let Some(cached) = state.get_cached_response(&cache_key).await {
+            if let Ok(parsed) = serde_json::from_value::<T>(cached) {
+                return Ok(parsed);
+            }
+        }
+    }
+
+    let lock = state.token_lock(token).await;
+    let _guard = lock.lock().await;
+
+    if !refresh {
+        if let Some(cached) = state.get_cached_response(&cache_key).await {
+            if let Ok(parsed) = serde_json::from_value::<T>(cached) {
+                return Ok(parsed);
+            }
+        }
+    }
+
+    match fetcher().await {
+        Ok(data) => {
+            if let Ok(json_val) = serde_json::to_value(&data) {
+                state.set_cached_response(cache_key, json_val).await;
+            }
+            Ok(data)
+        }
+        Err(ApiError::SessionExpired) => {
+            state.invalidate_token(token).await;
+            Err(ApiError::SessionExpired)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            "Token".parse::<axum::http::HeaderName>().expect("valid header"),
+            "Content-Type"
+                .parse::<axum::http::HeaderName>()
+                .expect("valid header"),
+            "Authorization"
+                .parse::<axum::http::HeaderName>()
+                .expect("valid header"),
+            "Cache-Control"
+                .parse::<axum::http::HeaderName>()
+                .expect("valid header"),
+        ])
+        .expose_headers([HeaderValue::from_static("content-type")
+            .to_str()
+            .expect("ascii")
+            .parse::<axum::http::HeaderName>()
+            .expect("valid header")]);
+
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/token", post(auth::login_handler))
+        .route("/v1/agenda", get(agenda::agenda_handler))
+        .route(
+            "/v1/agenda/event/{event_id}",
+            get(agenda::agenda_event_handler),
+        )
+        .route("/v1/notations", get(notations::notations_handler))
+        .route(
+            "/v1/notations/class",
+            get(notations::notations_class_handler),
+        )
+        .route("/v1/absences", get(absences::absences_handler))
+        .route(
+            "/v1/personal-informations",
+            get(personal::personal_info_handler),
+        )
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
