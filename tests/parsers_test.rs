@@ -1,0 +1,239 @@
+use api_isen::aurion::xml::parse_partial_response;
+use api_isen::error::ApiError;
+use api_isen::parsers::absences::parse_absences_html;
+use api_isen::parsers::notations::{parse_notations_class_html, parse_notations_html};
+use api_isen::parsers::personal::parse_personal_informations_html;
+use api_isen::parsers::planning::{parse_event_details_html, parse_schedule_events_json};
+
+#[test]
+fn parses_primefaces_partial_response_updates_and_login_redirect() {
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<partial-response id="j_id1">
+  <changes>
+    <update id="form:sidebar"><![CDATA[<ul class="ui-menu-list"><li>Mon compte</li></ul>]]></update>
+    <update id="j_id1:javax.faces.ViewState:0"><![CDATA[vs_12345]]></update>
+  </changes>
+</partial-response>"#;
+
+    let partial = parse_partial_response(xml).expect("valid xml");
+    assert_eq!(
+        partial.updates.get("j_id1:javax.faces.ViewState:0").map(String::as_str),
+        Some("vs_12345")
+    );
+    assert!(partial
+        .updates
+        .get("form:sidebar")
+        .expect("sidebar update")
+        .contains("Mon compte"));
+
+    let redirect_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<partial-response><redirect url="/login?expired=true"/></partial-response>"#;
+    let err = parse_partial_response(redirect_xml).expect_err("should map to SessionExpired");
+    assert!(matches!(err, ApiError::SessionExpired));
+}
+
+#[test]
+fn parses_full_two_tab_webaurion_profile_html() {
+    let html = r#"<!DOCTYPE html><html><body>
+<div id="form:tabPanelPrincipalFormulaireSupport">
+  <div role="tabpanel" aria-hidden="false">
+    <div class="div-grille-composants">
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Titre: </span></label></div><div class="colonne2"><span>Monsieur </span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Nom: </span></label></div><div class="colonne2"><span>DUPONT</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Prénom: </span></label></div><div class="colonne2"><span>Camille</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Autres prénoms </span></label></div><div class="colonne2"><span>Jean</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Sexe: </span></label></div><div class="colonne2"><span>Masculin</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Date naissance: </span></label></div><div class="colonne2"><span>12/04/2004</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Code postal ville naissance </span></label></div><div class="colonne2"><span>83000TOULON</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Nationalité: </span></label></div><div class="colonne2"><span>Française - FR</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Pays de naissance </span></label></div><div class="colonne2"><span>FRANCE</span></div></div>
+      <div class="ligne">
+        <div class="colonne1"><label><span class="ev_libelle">Adresse personnelle </span></label></div>
+        <div class="colonne2"><div class="composant-adresses"><div class="ui-datagrid"><table class="ui-datagrid-data"><tbody><tr class="ui-datagrid-row"><td class="ui-datagrid-column"><div class="div-composants-enfants"><div class="div-grille-composants">
+          <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Titre </span></label></div><div class="colonne2"><span>Monsieur</span></div></div>
+          <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Nom et prénom </span></label></div><div class="colonne2"><span>DUPONT Camille</span></div></div>
+          <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Rue (ligne 1) </span></label></div><div class="colonne2"><span>10 Rue de la Liberté</span></div></div>
+          <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Rue (ligne 2) </span></label></div><div class="colonne2"><span>Bâtiment B</span></div></div>
+          <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Rue (ligne 3) </span></label></div><div class="colonne2"><span>-</span></div></div>
+          <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Code postal ville </span></label></div><div class="colonne2"><span>83500LA SEYNE SUR MER</span></div></div>
+          <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Pays </span></label></div><div class="colonne2"><span>FRANCE</span></div></div>
+          <script type="text/javascript">PrimeFaces.cw("DataGrid","w1",{id:"form:1"});</script>
+        </div></div></td></tr></tbody></table></div></div></div>
+      </div>
+      <div class="ligne">
+        <div class="colonne1"><label><span class="ev_libelle">Adresse de facturation </span></label></div>
+        <div class="colonne2"><div class="composant-adresses"><div class="ui-datagrid"><table class="ui-datagrid-data"><tbody><tr class="ui-datagrid-row"><td class="ui-datagrid-column"><div class="div-composants-enfants"><div class="div-grille-composants">
+          <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Titre </span></label></div><div class="colonne2"><span>Monsieur</span></div></div>
+          <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Nom et prénom </span></label></div><div class="colonne2"><span>DUPONT Marc</span></div></div>
+          <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Rue (ligne 1) Adresse </span></label></div><div class="colonne2"><span>10 Rue de la Liberté</span></div></div>
+          <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Rue (ligne 2) Adresse </span></label></div><div class="colonne2"><span>Bâtiment B</span></div></div>
+          <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Code postal ville </span></label></div><div class="colonne2"><span>83500LA SEYNE SUR MER</span></div></div>
+          <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Pays </span></label></div><div class="colonne2"><span>FRANCE</span></div></div>
+        </div></div></td></tr></tbody></table></div></div></div>
+      </div>
+      <div class="ligne">
+        <div class="colonne1"><label><span class="ev_libelle">Téléphone parents </span></label></div>
+        <div class="colonne2"><div class="ui-datagrid"><table class="ui-datagrid-data"><tbody>
+          <tr class="ui-datagrid-row"><td class="ui-datagrid-column"><div class="div-composants-enfants"><div class="div-grille-composants"><div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Téléphone parents</span></label></div><div class="colonne2"><span>0601020304</span></div></div></div></div></td></tr>
+          <tr class="ui-datagrid-row"><td class="ui-datagrid-column"><div class="div-composants-enfants"><div class="div-grille-composants"><div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Téléphone parents</span></label></div><div class="colonne2"><span>0605060708</span></div></div></div></div></td></tr>
+        </tbody></table></div></div>
+      </div>
+      <div class="ligne">
+        <div class="colonne1"><label><span class="ev_libelle">Email parents </span></label></div>
+        <div class="colonne2"><div class="ui-datagrid"><table class="ui-datagrid-data"><tbody>
+          <tr class="ui-datagrid-row"><td class="ui-datagrid-column"><div class="div-composants-enfants"><div class="div-grille-composants"><div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Email parents</span></label></div><div class="colonne2"><span>parent1@example.fr</span></div></div></div></div></td></tr>
+          <tr class="ui-datagrid-row"><td class="ui-datagrid-column"><div class="div-composants-enfants"><div class="div-grille-composants"><div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Email parents</span></label></div><div class="colonne2"><span>parent2@example.fr</span></div></div></div></div></td></tr>
+        </tbody></table></div></div>
+      </div>
+      <div class="ligne">
+        <div class="colonne1"><label><span class="ev_libelle">Email personnel </span></label></div>
+        <div class="colonne2"><div class="ui-datagrid"><table class="ui-datagrid-data"><tbody>
+          <tr class="ui-datagrid-row"><td class="ui-datagrid-column"><div class="div-composants-enfants"><div class="div-grille-composants"><div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Email personnel</span></label></div><div class="colonne2"><span>camille.dupont@example.fr</span></div></div></div></div></td></tr>
+        </tbody></table></div></div>
+      </div>
+    </div>
+  </div>
+  <div role="tabpanel" aria-hidden="true">
+    <div class="div-grille-composants">
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Année d'obtention du bac </span></label></div><div class="colonne2"><span>2023</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Série du BAC </span></label></div><div class="colonne2"><span>Général</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Détail autre série du BAC </span></label></div><div class="colonne2"><span>-</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Terminale générale spé 1 </span></label></div><div class="colonne2"><span>Spécialité mathématiques</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Terminale générale spé 2 </span></label></div><div class="colonne2"><span>Numérique et sciences informatiques</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Terminale générale spé abandonnée </span></label></div><div class="colonne2"><span>Physique - Chimie</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Moyenne du BAC </span></label></div><div class="colonne2"><span>14.26</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Mention du bac </span></label></div><div class="colonne2"><span>Bien</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Académie du bac </span></label></div><div class="colonne2"><span>nice</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Etablissement du Bac : </span></label></div><div class="colonne2"><span>Lycée Beaussier</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Code établissement: </span></label></div><div class="colonne2"><span>0830050D</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Type du dernier diplôme obtenu (dont prépa) </span></label></div><div class="colonne2"><span>Baccalauréat</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Etablissement dernier diplôme obtenu (dont prépa) </span></label></div><div class="colonne2"><span>Lycée Beaussier</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Code établissement dernier diplôme obtenu (dont prépa) </span></label></div><div class="colonne2"><span>0830050D</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">NOM du père </span></label></div><div class="colonne2"><span>Dupont</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Prénom du père </span></label></div><div class="colonne2"><span>Marc</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Profession du père </span></label></div><div class="colonne2"><span>CADRE INFORMATIQUE</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">NOM de la mère </span></label></div><div class="colonne2"><span>Dupont</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Prénom de la mère </span></label></div><div class="colonne2"><span>Claire</span></div></div>
+      <div class="ligne"><div class="colonne1"><label><span class="ev_libelle">Profession de la mère </span></label></div><div class="colonne2"><span>RETRAITEE</span></div></div>
+      <div class="ligne">
+        <div class="colonne1"><label><span class="ev_libelle">Utilisation de mon image à des fins de promotion de mon école </span></label><div class="ui-tooltip">Info</div><script type="text/javascript">PrimeFaces.cw("Tooltip","w2",{id:"t1"});</script></div>
+        <div class="colonne2"><span>Accepte </span><div class="div-message">ok</div></div>
+      </div>
+    </div>
+  </div>
+</div></body></html>"#;
+
+    let info = parse_personal_informations_html(html);
+    assert_eq!(info.title, "Monsieur");
+    assert_eq!(info.name, "DUPONT");
+    assert_eq!(info.first_name, "Camille");
+    assert_eq!(info.birth_place, "83000 TOULON");
+    assert_eq!(info.birth_country, "FRANCE");
+    assert_eq!(
+        info.personal_address.postal_code_city,
+        "83500 LA SEYNE SUR MER"
+    );
+    assert_eq!(info.billing_address.name, "DUPONT Marc");
+    assert_eq!(info.parents_phones, vec!["0601020304", "0605060708"]);
+    assert_eq!(
+        info.parents_emails,
+        vec!["parent1@example.fr", "parent2@example.fr"]
+    );
+    assert_eq!(info.personal_email, "camille.dupont@example.fr");
+    assert_eq!(info.bac.year, "2023");
+    assert_eq!(info.bac.spe1, "Spécialité mathématiques");
+    assert_eq!(info.bac.spe2, "Numérique et sciences informatiques");
+    assert_eq!(info.bac.abandoned_spe, "Physique - Chimie");
+    assert_eq!(info.bac.note, "14.26");
+    assert_eq!(info.bac.merit, "Bien");
+    assert_eq!(info.bac.academy, "nice");
+    assert_eq!(info.bac.school, "Lycée Beaussier");
+    assert_eq!(info.bac.school_code, "0830050D");
+    assert_eq!(info.last_diploma.r#type, "Baccalauréat");
+    assert_eq!(info.father.occupation, "CADRE INFORMATIQUE");
+    assert_eq!(info.mother.occupation, "RETRAITEE");
+    assert_eq!(info.can_isen_use_personal_image, Some(true));
+}
+
+#[test]
+fn parses_notations_class_absences_and_schedule_details() {
+    let notations_html = r#"<html><table><tbody>
+      <tr role="row">
+        <td role="gridcell">13/11/2026</td>
+        <td role="gridcell">26_ISEN_ISENA4_S7_ELEC</td>
+        <td role="gridcell">Partiel Élec</td>
+        <td role="gridcell">11.50</td>
+        <td role="gridcell"></td>
+        <td role="gridcell">Bien</td>
+        <td role="gridcell">DOE John, SMITH Jane</td>
+      </tr>
+    </tbody></table></html>"#;
+    let notes = parse_notations_html(notations_html);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].teachers, vec!["DOE John", "SMITH Jane"]);
+    assert_eq!(notes[0].note, "11.50");
+
+    let class_html = r#"<html><table><tbody>
+      <tr role="row">
+        <td role="gridcell">26_ISEN_ISENA4_S7_ELEC</td>
+        <td role="gridcell">Partiel Élec</td>
+        <td role="gridcell">11.50</td>
+        <td role="gridcell">12.40</td>
+        <td role="gridcell">4.50</td>
+        <td role="gridcell">18.00</td>
+        <td role="gridcell">28</td>
+      </tr>
+    </tbody></table></html>"#;
+    let class_notes = parse_notations_class_html(class_html);
+    assert_eq!(class_notes.len(), 1);
+    assert_eq!(class_notes[0].code, "26_ISEN_ISENA4_S7_ELEC");
+    assert_eq!(class_notes[0].average, "12.40");
+    assert_eq!(class_notes[0].min, "4.50");
+    assert_eq!(class_notes[0].max, "18.00");
+
+    let absences_html = r#"<html><table><tbody>
+      <tr role="row">
+        <td role="gridcell">01/12/2026</td>
+        <td role="gridcell">Absence excusée</td>
+        <td role="gridcell">02:00</td>
+        <td role="gridcell">08:00 - 10:00</td>
+        <td role="gridcell">Langues</td>
+        <td role="gridcell">MARTIN Paul - ROSSI Claire</td>
+        <td role="gridcell">Anglais</td>
+      </tr>
+    </tbody></table></html>"#;
+    let absences = parse_absences_html(absences_html);
+    assert_eq!(absences.len(), 1);
+    assert_eq!(absences[0].teachers, vec!["MARTIN Paul", "ROSSI Claire"]);
+
+    let events = parse_schedule_events_json(
+        r#"{"events":[{"id":"10","title":"Test","start":"2026-12-03T08:00:00+0100","end":"2026-12-03T10:00:00+0100","allDay":false,"editable":false,"className":"CM"}]}"#,
+    )
+    .expect("valid json");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, "10");
+
+    let modal_html = r#"<html><body>
+      <div class="ui-grid-row"><div>Statut</div><div>PLANIFIE</div></div>
+      <div class="ui-grid-row"><div>Matière</div><div>Automatique</div></div>
+      <div class="ui-grid-row"><div>Type</div><div>CM</div></div>
+      <div class="ui-grid-row"><div>Description</div><div>Intro</div></div>
+      <div class="ui-grid-row"><div>Papier</div><div>Non</div></div>
+      <table><tbody>
+        <tr role="row"><td role="gridcell">Du jeudi</td><td role="gridcell">à 08:00</td></tr>
+        <tr role="row"><td role="gridcell">Au jeudi</td><td role="gridcell">à 12:00</td></tr>
+      </tbody></table>
+      <table><tbody><tr role="row"><td role="gridcell">317</td><td role="gridcell">Salle 317</td></tr></tbody></table>
+      <table><tbody><tr role="row"><td role="gridcell">DOE</td><td role="gridcell">Jane</td></tr></tbody></table>
+      <table><tbody></tbody></table>
+      <table><tbody><tr role="row"><td role="gridcell">ISENA4</td></tr></tbody></table>
+      <table><tbody><tr role="row"><td role="gridcell">Cours Auto</td><td role="gridcell">Mod Auto</td></tr></tbody></table>
+    </body></html>"#;
+    let details = parse_event_details_html("10", modal_html);
+    assert_eq!(details.status, "PLANIFIE");
+    assert_eq!(details.is_paper, Some(false));
+    assert_eq!(details.rooms, vec!["Salle 317"]);
+    assert_eq!(details.teachers, vec!["DOE Jane"]);
+    assert_eq!(details.groups, vec!["ISENA4"]);
+    assert_eq!(details.course_name, "Cours Auto");
+}
