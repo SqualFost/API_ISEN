@@ -1,10 +1,13 @@
 use api_isen::aurion::xml::parse_partial_response;
 use api_isen::error::ApiError;
+use api_isen::models::ScheduleEventDetails;
 use api_isen::openapi::ApiDoc;
 use api_isen::parsers::absences::parse_absences_html;
 use api_isen::parsers::notations::{parse_notations_class_html, parse_notations_html};
 use api_isen::parsers::personal::parse_personal_informations_html;
-use api_isen::parsers::planning::{parse_event_details_html, parse_schedule_events_json};
+use api_isen::parsers::planning::{
+    is_empty_event_details, parse_event_details_html, parse_schedule_events_json,
+};
 use utoipa::OpenApi;
 
 #[test]
@@ -241,6 +244,8 @@ fn parses_notations_class_absences_and_schedule_details() {
     assert_eq!(details.teachers, vec!["DOE Jane"]);
     assert_eq!(details.groups, vec!["ISENA4"]);
     assert_eq!(details.course_name, "Cours Auto");
+    assert!(!is_empty_event_details(&details));
+    assert!(is_empty_event_details(&ScheduleEventDetails::default()));
 }
 
 #[test]
