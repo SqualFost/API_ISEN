@@ -102,7 +102,9 @@ pub fn build_router(state: AppState) -> Router {
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([
-            "Token".parse::<axum::http::HeaderName>().expect("valid header"),
+            "Token"
+                .parse::<axum::http::HeaderName>()
+                .expect("valid header"),
             "Content-Type"
                 .parse::<axum::http::HeaderName>()
                 .expect("valid header"),

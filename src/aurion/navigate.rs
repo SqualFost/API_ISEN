@@ -57,15 +57,13 @@ fn extract_onclick_menuid(item_el: ElementRef<'_>) -> Option<String> {
 }
 
 fn first_child_menu_list<'a>(li: ElementRef<'a>) -> Option<ElementRef<'a>> {
-    li.children()
-        .filter_map(ElementRef::wrap)
-        .find(|el| {
-            el.value().name() == "ul"
-                && el
-                    .value()
-                    .classes()
-                    .any(|c| c == "ui-menu-child" || c == "ui-menu-list")
-        })
+    li.children().filter_map(ElementRef::wrap).find(|el| {
+        el.value().name() == "ul"
+            && el
+                .value()
+                .classes()
+                .any(|c| c == "ui-menu-child" || c == "ui-menu-list")
+    })
 }
 
 fn find_sidebar_step(
@@ -206,7 +204,7 @@ async fn post_sidebar_navigation(
     token: &str,
     view_state: &str,
     sidebar_id: &str,
-) -> Result<String, ApiError> {
+) -> Result<(String, String), ApiError> {
     let url = main_menu_url(&state.config.aurion_base_url);
     let cookie_header = format!("JSESSIONID={token}");
 
@@ -225,24 +223,32 @@ async fn post_sidebar_navigation(
         .await
         .map_err(map_reqwest_error)?;
 
+    let status = resp.status();
+    let final_url = resp.url().to_string();
     let body = resp.text().await.map_err(map_reqwest_error)?;
+    tracing::debug!(
+        sidebar_id,
+        %status,
+        %final_url,
+        body_len = body.len(),
+        has_view_state = extract_view_state(&body).is_some(),
+        "sidebar navigation response"
+    );
+
+    if !status.is_success() {
+        return Err(ApiError::UpstreamError(format!(
+            "statut HTTP {status} lors de la navigation menu ({sidebar_id})"
+        )));
+    }
     if is_login_page(&body) {
         return Err(ApiError::SessionExpired);
     }
-    Ok(body)
+    Ok((body, final_url))
 }
 
-/// Navigates via WebAurion's JSF sidebar menu to the requested page and returns its HTML.
-/// Caches discovered `form:sidebar_menuid` values per token so repeat navigations save
-/// submenu expansion AJAX round-trips.
-pub async fn navigate_to_menu(
-    state: &AppState,
-    token: &str,
-    menu_path: &[&str],
-) -> Result<String, ApiError> {
+async fn fetch_main_menu(state: &AppState, token: &str) -> Result<(String, String), ApiError> {
     let url = main_menu_url(&state.config.aurion_base_url);
     let cookie_header = format!("JSESSIONID={token}");
-    let menu_key = menu_path.join("/");
 
     let home_resp = state
         .http_client
@@ -267,22 +273,35 @@ pub async fn navigate_to_menu(
         return Err(ApiError::SessionExpired);
     }
 
-    let mut view_state = extract_view_state(&home_html).ok_or_else(|| {
+    let view_state = extract_view_state(&home_html).ok_or_else(|| {
         ApiError::ParseError("javax.faces.ViewState absent sur MainMenuPage".to_string())
     })?;
 
+    Ok((home_html, view_state))
+}
+
+/// Navigates via WebAurion's JSF sidebar menu to the requested page and returns its HTML.
+/// Caches discovered `form:sidebar_menuid` values per token so repeat navigations save
+/// submenu expansion AJAX round-trips.
+pub async fn navigate_to_menu(
+    state: &AppState,
+    token: &str,
+    menu_path: &[&str],
+) -> Result<String, ApiError> {
+    let menu_key = menu_path.join("/");
+    let (mut home_html, mut view_state) = fetch_main_menu(state, token).await?;
+
     if let Some(cached_id) = state.get_cached_sidebar_id(token, &menu_key).await {
-        let candidate_page =
-            post_sidebar_navigation(state, token, &view_state, &cached_id).await?;
-        if !candidate_page.contains("MainMenuPage")
-            && !candidate_page.contains("webscolaapp.Sidebar.ID_SUBMENU")
+        if let Ok((candidate_page, final_url)) =
+            post_sidebar_navigation(state, token, &view_state, &cached_id).await
         {
-            return Ok(candidate_page);
+            if !final_url.contains("MainMenuPage") && extract_view_state(&candidate_page).is_some()
+            {
+                return Ok(candidate_page);
+            }
         }
         state.invalidate_sidebar_id(token, &menu_key).await;
-        if let Some(vs) = extract_view_state(&candidate_page) {
-            view_state = vs;
-        }
+        (home_html, view_state) = fetch_main_menu(state, token).await?;
     }
 
     let (sidebar_id, resolved_vs) =
@@ -291,5 +310,6 @@ pub async fn navigate_to_menu(
         .set_cached_sidebar_id(token, &menu_key, sidebar_id.clone())
         .await;
 
-    post_sidebar_navigation(state, token, &resolved_vs, &sidebar_id).await
+    let (page, _) = post_sidebar_navigation(state, token, &resolved_vs, &sidebar_id).await?;
+    Ok(page)
 }

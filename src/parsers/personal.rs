@@ -49,8 +49,9 @@ fn parse_grid_panel(container: ElementRef<'_>, info: &mut PersonalInformations) 
                 match label.as_str() {
                     "adresse personnelle" => info.personal_address = addr,
                     "adresse parents" => info.parents_address = addr,
-                    "adresse pour l'envoi du bulletin"
-                    | "adresse pour l'envoi des bulletins" => info.report_sending_address = addr,
+                    "adresse pour l'envoi du bulletin" | "adresse pour l'envoi des bulletins" => {
+                        info.report_sending_address = addr
+                    }
                     "adresse de facturation" => info.billing_address = addr,
                     _ => {}
                 }
@@ -287,11 +288,11 @@ fn has_ancestor_with_class(el: ElementRef<'_>, class_name: &str) -> bool {
 /// `<style>`, PrimeFaces `.ui-message`, and `.ui-tooltip` nodes.
 pub fn clean_element_text(el: ElementRef<'_>) -> String {
     let mut out = String::new();
-    collect_visible_text(el.id(), el, &mut out);
+    collect_visible_text(el, &mut out);
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn collect_visible_text(_root_id: ego_tree::NodeId, el: ElementRef<'_>, out: &mut String) {
+fn collect_visible_text(el: ElementRef<'_>, out: &mut String) {
     for child in el.children() {
         match child.value() {
             Node::Text(txt) => {
@@ -313,7 +314,7 @@ fn collect_visible_text(_root_id: ego_tree::NodeId, el: ElementRef<'_>, out: &mu
                     continue;
                 }
                 if let Some(child_ref) = ElementRef::wrap(child) {
-                    collect_visible_text(_root_id, child_ref, out);
+                    collect_visible_text(child_ref, out);
                 }
             }
             _ => {}

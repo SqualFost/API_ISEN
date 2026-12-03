@@ -17,7 +17,10 @@ fn parses_primefaces_partial_response_updates_and_login_redirect() {
 
     let partial = parse_partial_response(xml).expect("valid xml");
     assert_eq!(
-        partial.updates.get("j_id1:javax.faces.ViewState:0").map(String::as_str),
+        partial
+            .updates
+            .get("j_id1:javax.faces.ViewState:0")
+            .map(String::as_str),
         Some("vs_12345")
     );
     assert!(partial

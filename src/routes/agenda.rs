@@ -57,14 +57,15 @@ pub async fn agenda_event_handler(
     let token = extract_token(&headers)?;
     let trimmed_id = event_id.trim();
     if trimmed_id.is_empty() {
-        return Err(ApiError::BadRequest("identifiant d'événement manquant".to_string()));
+        return Err(ApiError::BadRequest(
+            "identifiant d'événement manquant".to_string(),
+        ));
     }
     let cache_key = format!("agenda_event::{trimmed_id}");
 
     let details = cached_token_fetch(&state, &token, &cache_key, query.refresh, || async {
         let planning_html = navigate_to_menu(&state, &token, MENU_AGENDA).await?;
-        let modal_html =
-            fetch_event_modal_html(&state, &token, &planning_html, trimmed_id).await?;
+        let modal_html = fetch_event_modal_html(&state, &token, &planning_html, trimmed_id).await?;
         Ok(parse_event_details_html(trimmed_id, &modal_html))
     })
     .await?;
