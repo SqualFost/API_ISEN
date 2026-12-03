@@ -152,6 +152,15 @@ pub fn parse_event_details_html(event_id: &str, html: &str) -> ScheduleEventDeta
     details
 }
 
+/// Returns `true` when the parsed modal returned no meaningful course details.
+pub fn is_empty_event_details(details: &ScheduleEventDetails) -> bool {
+    details.course_name.trim().is_empty()
+        && details.subject.trim().is_empty()
+        && details.start.trim().is_empty()
+        && details.rooms.is_empty()
+        && details.teachers.is_empty()
+}
+
 fn format_name_pair(cells: &[String]) -> String {
     cells
         .iter()

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{Datelike, Duration, TimeZone, Utc, Weekday};
 use chrono_tz::Europe::Paris;
 use reqwest::header::{CONTENT_TYPE, COOKIE};
@@ -58,14 +60,22 @@ pub fn resolve_schedule_bounds(start: Option<&str>, end: Option<&str>) -> (Strin
     (resolved_start, resolved_end)
 }
 
-/// Fetches the raw PrimeFaces schedule update payload containing `{"events": [...]}`.
-pub async fn fetch_schedule_json(
+fn extract_updated_view_state(updates: &HashMap<String, String>) -> Option<String> {
+    updates
+        .iter()
+        .find(|(k, v)| k.contains("javax.faces.ViewState") && !v.trim().is_empty())
+        .map(|(_, v)| v.trim().to_string())
+}
+
+/// Fetches the raw PrimeFaces schedule update payload containing `{"events": [...]}` along with any
+/// updated `javax.faces.ViewState` returned by PrimeFaces.
+pub async fn fetch_schedule_json_with_view_state(
     state: &AppState,
     token: &str,
     planning_html: &str,
     start: Option<&str>,
     end: Option<&str>,
-) -> Result<String, ApiError> {
+) -> Result<(String, Option<String>), ApiError> {
     if is_login_page(planning_html) {
         return Err(ApiError::SessionExpired);
     }
@@ -111,12 +121,27 @@ pub async fn fetch_schedule_json(
 
     let xml_body = resp.text().await.map_err(map_reqwest_error)?;
     let partial = parse_partial_response(&xml_body)?;
-
-    Ok(partial
+    let next_vs = extract_updated_view_state(&partial.updates);
+    let raw_json = partial
         .updates
         .get(&form_id)
         .cloned()
-        .unwrap_or_else(|| "{\"events\":[]}".to_string()))
+        .unwrap_or_else(|| "{\"events\":[]}".to_string());
+
+    Ok((raw_json, next_vs))
+}
+
+/// Fetches the raw PrimeFaces schedule update payload containing `{"events": [...]}`.
+pub async fn fetch_schedule_json(
+    state: &AppState,
+    token: &str,
+    planning_html: &str,
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<String, ApiError> {
+    let (raw_json, _) =
+        fetch_schedule_json_with_view_state(state, token, planning_html, start, end).await?;
+    Ok(raw_json)
 }
 
 /// Fetches the `form:modaleDetail` HTML fragment for a specific agenda `event_id`.
@@ -125,12 +150,17 @@ pub async fn fetch_event_modal_html(
     token: &str,
     planning_html: &str,
     event_id: &str,
+    view_state_override: Option<&str>,
 ) -> Result<String, ApiError> {
     if is_login_page(planning_html) {
         return Err(ApiError::SessionExpired);
     }
 
-    let view_state = extract_view_state(planning_html)
+    let view_state = view_state_override
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| extract_view_state(planning_html))
         .ok_or_else(|| ApiError::ParseError("ViewState absent sur Planning.xhtml".to_string()))?;
     let form_id = extract_schedule_form_id(planning_html).ok_or_else(|| {
         ApiError::ParseError("composant div.schedule absent sur Planning.xhtml".to_string())
