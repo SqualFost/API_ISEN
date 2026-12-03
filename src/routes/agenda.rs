@@ -1,0 +1,73 @@
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::Json;
+use serde::Deserialize;
+
+use crate::aurion::navigate::navigate_to_menu;
+use crate::aurion::schedule::{
+    fetch_event_modal_html, fetch_schedule_json, resolve_schedule_bounds,
+};
+use crate::aurion::MENU_AGENDA;
+use crate::error::ApiError;
+use crate::models::{ScheduleEvent, ScheduleEventDetails};
+use crate::parsers::planning::{parse_event_details_html, parse_schedule_events_json};
+use crate::routes::{cached_token_fetch, extract_token, RefreshQuery};
+use crate::state::AppState;
+
+#[derive(Debug, Deserialize)]
+pub struct AgendaQuery {
+    pub start: Option<String>,
+    pub end: Option<String>,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+pub async fn agenda_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AgendaQuery>,
+) -> Result<Json<Vec<ScheduleEvent>>, ApiError> {
+    let token = extract_token(&headers)?;
+    let (start, end) = resolve_schedule_bounds(query.start.as_deref(), query.end.as_deref());
+    let cache_key = format!("agenda::{start}::{end}");
+
+    let events = cached_token_fetch(&state, &token, &cache_key, query.refresh, || async {
+        let planning_html = navigate_to_menu(&state, &token, MENU_AGENDA).await?;
+        let raw_json = fetch_schedule_json(
+            &state,
+            &token,
+            &planning_html,
+            Some(start.as_str()),
+            Some(end.as_str()),
+        )
+        .await?;
+        parse_schedule_events_json(&raw_json)
+    })
+    .await?;
+
+    Ok(Json(events))
+}
+
+pub async fn agenda_event_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(event_id): Path<String>,
+    Query(query): Query<RefreshQuery>,
+) -> Result<Json<ScheduleEventDetails>, ApiError> {
+    let token = extract_token(&headers)?;
+    let trimmed_id = event_id.trim();
+    if trimmed_id.is_empty() {
+        return Err(ApiError::BadRequest("identifiant d'événement manquant".to_string()));
+    }
+    let cache_key = format!("agenda_event::{trimmed_id}");
+
+    let details = cached_token_fetch(&state, &token, &cache_key, query.refresh, || async {
+        let planning_html = navigate_to_menu(&state, &token, MENU_AGENDA).await?;
+        let modal_html =
+            fetch_event_modal_html(&state, &token, &planning_html, trimmed_id).await?;
+        Ok(parse_event_details_html(trimmed_id, &modal_html))
+    })
+    .await?;
+
+    Ok(Json(details))
+}
