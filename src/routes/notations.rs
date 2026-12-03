@@ -5,12 +5,24 @@ use axum::Json;
 use crate::aurion::navigate::navigate_to_menu;
 use crate::aurion::table::{detect_datatable_id, notations_form_fields, scrap_table};
 use crate::aurion::{notations_class_url, notations_url, MENU_NOTATIONS, MENU_NOTATIONS_CLASS};
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorBody};
 use crate::models::{Notation, NotationClass};
 use crate::parsers::notations::{parse_notations_class_html, parse_notations_html};
 use crate::routes::{cached_token_fetch, extract_token, RefreshQuery};
 use crate::state::AppState;
 
+#[utoipa::path(
+    get,
+    path = "/v1/notations",
+    tag = "Notations",
+    security(("ApiKeyAuth" = [])),
+    params(RefreshQuery),
+    responses(
+        (status = 200, description = "Liste des notes individuelles de l'étudiant", body = [Notation]),
+        (status = 401, description = "Jeton manquant ou expiré", body = ErrorBody),
+        (status = 502, description = "Erreur WebAurion", body = ErrorBody)
+    )
+)]
 pub async fn notations_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -38,6 +50,18 @@ pub async fn notations_handler(
     Ok(Json(notations))
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/notations/class",
+    tag = "Notations",
+    security(("ApiKeyAuth" = [])),
+    params(RefreshQuery),
+    responses(
+        (status = 200, description = "Statistiques de promotion (moyenne, min, max, présence)", body = [NotationClass]),
+        (status = 401, description = "Jeton manquant ou expiré", body = ErrorBody),
+        (status = 502, description = "Erreur WebAurion", body = ErrorBody)
+    )
+)]
 pub async fn notations_class_handler(
     State(state): State<AppState>,
     headers: HeaderMap,

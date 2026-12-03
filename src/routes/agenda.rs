@@ -8,20 +8,36 @@ use crate::aurion::schedule::{
     fetch_event_modal_html, fetch_schedule_json, resolve_schedule_bounds,
 };
 use crate::aurion::MENU_AGENDA;
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorBody};
 use crate::models::{ScheduleEvent, ScheduleEventDetails};
 use crate::parsers::planning::{parse_event_details_html, parse_schedule_events_json};
 use crate::routes::{cached_token_fetch, extract_token, RefreshQuery};
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct AgendaQuery {
+    /// Date de début (JJ/MM/AAAA, AAAA-MM-JJ ou timestamp ms)
     pub start: Option<String>,
+    /// Date de fin (JJ/MM/AAAA, AAAA-MM-JJ ou timestamp ms)
     pub end: Option<String>,
+    /// Force le rafraîchissement depuis WebAurion
     #[serde(default)]
     pub refresh: bool,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/agenda",
+    tag = "Agenda",
+    security(("ApiKeyAuth" = [])),
+    params(AgendaQuery),
+    responses(
+        (status = 200, description = "Liste des créneaux de l'emploi du temps", body = [ScheduleEvent]),
+        (status = 401, description = "Jeton manquant ou expiré", body = ErrorBody),
+        (status = 502, description = "Erreur WebAurion", body = ErrorBody)
+    )
+)]
 pub async fn agenda_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -48,6 +64,22 @@ pub async fn agenda_handler(
     Ok(Json(events))
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/agenda/event/{event_id}",
+    tag = "Agenda",
+    security(("ApiKeyAuth" = [])),
+    params(
+        ("event_id" = String, Path, description = "Identifiant de l'événement WebAurion"),
+        RefreshQuery
+    ),
+    responses(
+        (status = 200, description = "Détails complets du créneau (salles, enseignants, étudiants, module)", body = ScheduleEventDetails),
+        (status = 400, description = "Identifiant invalide", body = ErrorBody),
+        (status = 401, description = "Jeton manquant ou expiré", body = ErrorBody),
+        (status = 502, description = "Erreur WebAurion", body = ErrorBody)
+    )
+)]
 pub async fn agenda_event_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
