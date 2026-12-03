@@ -1,9 +1,11 @@
 use api_isen::aurion::xml::parse_partial_response;
 use api_isen::error::ApiError;
+use api_isen::openapi::ApiDoc;
 use api_isen::parsers::absences::parse_absences_html;
 use api_isen::parsers::notations::{parse_notations_class_html, parse_notations_html};
 use api_isen::parsers::personal::parse_personal_informations_html;
 use api_isen::parsers::planning::{parse_event_details_html, parse_schedule_events_json};
+use utoipa::OpenApi;
 
 #[test]
 fn parses_primefaces_partial_response_updates_and_login_redirect() {
@@ -239,4 +241,37 @@ fn parses_notations_class_absences_and_schedule_details() {
     assert_eq!(details.teachers, vec!["DOE Jane"]);
     assert_eq!(details.groups, vec!["ISENA4"]);
     assert_eq!(details.course_name, "Cours Auto");
+}
+
+#[test]
+fn generates_complete_openapi_spec() {
+    let spec = ApiDoc::openapi();
+    let json = serde_json::to_value(&spec).expect("valid openapi json");
+
+    let paths = json["paths"].as_object().expect("paths object");
+    for expected_path in [
+        "/health",
+        "/v1/token",
+        "/v1/agenda",
+        "/v1/agenda/event/{event_id}",
+        "/v1/notations",
+        "/v1/notations/class",
+        "/v1/absences",
+        "/v1/personal-informations",
+    ] {
+        assert!(
+            paths.contains_key(expected_path),
+            "missing path {expected_path}"
+        );
+    }
+
+    let schemes = json["components"]["securitySchemes"]
+        .as_object()
+        .expect("securitySchemes object");
+    assert!(schemes.contains_key("ApiKeyAuth"));
+
+    let schemas = json["components"]["schemas"]
+        .as_object()
+        .expect("schemas object");
+    assert!(schemas.contains_key("PersonalInformations"));
 }

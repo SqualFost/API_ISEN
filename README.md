@@ -8,10 +8,17 @@ API REST asynchrone en **Rust** (`axum` + `reqwest` + `scraper` + `quick-xml`) p
 - **Pool HTTP + cache menu + cache TTL en mémoire** : réutilisation TLS/keep-alive, mise en cache du `form:sidebar_menuid`, et cache par endpoint (`?refresh=true` pour forcer le rafraîchissement).
 - **Corrections de format** : tableaux JSON jamais `null` (`[]`), plus de champs `code`/`name` inversés sur `/v1/notations/class`.
 
+## Documentation interactive (Swagger / OpenAPI 3)
+
+- **Swagger UI** : `GET /swagger/` (redirection automatique depuis `/` et `/v1`)
+- **Spécification OpenAPI JSON** : `GET /api-docs/openapi.json`
+
 ## Endpoints
 
 | Méthode | Chemin | En-tête | Description |
 | :--- | :--- | :--- | :--- |
+| `GET` | `/swagger/` | — | Interface interactive Swagger UI |
+| `GET` | `/api-docs/openapi.json` | — | Schéma OpenAPI 3.1 au format JSON |
 | `GET` | `/health` | — | État du service (`200 OK`) |
 | `POST` | `/v1/token` | — | Connexion WebAurion (`{ "username", "password" }`), renvoie le `JSESSIONID` |
 | `GET` | `/v1/agenda` | `Token` | Emploi du temps (`?start=&end=&refresh=`) |

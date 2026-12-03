@@ -7,29 +7,43 @@ pub mod personal;
 use std::future::Future;
 
 use axum::http::{HeaderMap, HeaderValue, Method};
+use axum::response::Redirect;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
+use utoipa::OpenApi;
+use utoipa_swagger_ui::SwaggerUi;
 
 use crate::error::ApiError;
+use crate::openapi::ApiDoc;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct RefreshQuery {
+    /// Force le rafraîchissement depuis WebAurion sans utiliser le cache mémoire
     #[serde(default)]
     pub refresh: bool,
 }
 
-#[derive(Serialize)]
-struct HealthBody {
-    status: &'static str,
-    service: &'static str,
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct HealthBody {
+    pub status: &'static str,
+    pub service: &'static str,
 }
 
-async fn health() -> Json<HealthBody> {
+#[utoipa::path(
+    get,
+    path = "/health",
+    tag = "System",
+    responses(
+        (status = 200, description = "Service opérationnel", body = HealthBody)
+    )
+)]
+pub async fn health() -> Json<HealthBody> {
     Json(HealthBody {
         status: "ok",
         service: "api_isen",
@@ -122,6 +136,9 @@ pub fn build_router(state: AppState) -> Router {
             .expect("valid header")]);
 
     Router::new()
+        .route("/", get(|| async { Redirect::temporary("/swagger") }))
+        .route("/v1", get(|| async { Redirect::temporary("/swagger") }))
+        .merge(SwaggerUi::new("/swagger").url("/api-docs/openapi.json", ApiDoc::openapi()))
         .route("/health", get(health))
         .route("/v1/token", post(auth::login_handler))
         .route("/v1/agenda", get(agenda::agenda_handler))
