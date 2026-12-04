@@ -65,32 +65,21 @@ pub fn parse_event_details_html(event_id: &str, html: &str) -> ScheduleEventDeta
         }
     }
 
-    let Ok(table_sel) = Selector::parse("table") else {
-        return details;
-    };
-    let Ok(row_sel) = Selector::parse("tr[role='row']") else {
-        return details;
-    };
-    let Ok(cell_sel) = Selector::parse("td[role='gridcell']") else {
-        return details;
-    };
+    let tables = extract_logical_tables(&doc);
 
     let mut start_parts = Vec::new();
     let mut end_parts = Vec::new();
 
-    for (table_idx, table) in doc.select(&table_sel).enumerate() {
-        for (row_idx, tr) in table.select(&row_sel).enumerate() {
-            let cells: Vec<String> = tr
-                .select(&cell_sel)
-                .map(|td| td.text().collect::<String>().trim().to_string())
-                .collect();
+    for (logical_idx, table) in tables.into_iter().enumerate() {
+        let kind = classify_table(&table.labels, logical_idx);
 
+        for (row_idx, cells) in table.rows.into_iter().enumerate() {
             if cells.is_empty() {
                 continue;
             }
 
-            match table_idx {
-                0 => {
+            match kind {
+                Some(TableKind::ScheduleTimes) => {
                     let joined = cells
                         .into_iter()
                         .filter(|s| !s.is_empty())
@@ -104,33 +93,33 @@ pub fn parse_event_details_html(event_id: &str, html: &str) -> ScheduleEventDeta
                         end_parts.push(joined);
                     }
                 }
-                1 => {
+                Some(TableKind::Rooms) => {
                     if let Some(room) = cells.get(1).or_else(|| cells.first()) {
                         if !room.is_empty() {
                             details.rooms.push(room.clone());
                         }
                     }
                 }
-                2 => {
+                Some(TableKind::Teachers) => {
                     let full = format_name_pair(&cells);
                     if !full.is_empty() {
                         details.teachers.push(full);
                     }
                 }
-                3 => {
+                Some(TableKind::Students) => {
                     let full = format_name_pair(&cells);
                     if !full.is_empty() {
                         details.students.push(full);
                     }
                 }
-                4 => {
+                Some(TableKind::Groups) => {
                     for g in cells {
                         if !g.is_empty() {
                             details.groups.push(g);
                         }
                     }
                 }
-                5 => {
+                Some(TableKind::CourseModule) => {
                     if let Some(c) = cells.first() {
                         if !c.is_empty() {
                             details.course_name = c.clone();
@@ -142,7 +131,7 @@ pub fn parse_event_details_html(event_id: &str, html: &str) -> ScheduleEventDeta
                         }
                     }
                 }
-                _ => {}
+                None => {}
             }
         }
     }
@@ -150,6 +139,186 @@ pub fn parse_event_details_html(event_id: &str, html: &str) -> ScheduleEventDeta
     details.start = start_parts.join(" ").trim().to_string();
     details.end = end_parts.join(" ").trim().to_string();
     details
+}
+
+#[derive(Clone, Copy)]
+enum TableKind {
+    ScheduleTimes,
+    Rooms,
+    Teachers,
+    Students,
+    Groups,
+    CourseModule,
+}
+
+struct LogicalTable {
+    labels: String,
+    rows: Vec<Vec<String>>,
+}
+
+fn has_ancestor_class(el: scraper::ElementRef<'_>, class_name: &str) -> bool {
+    let mut cur = el.parent();
+    while let Some(node) = cur {
+        if let Some(parent_el) = scraper::ElementRef::wrap(node) {
+            if parent_el.value().classes().any(|c| c == class_name) {
+                return true;
+            }
+        }
+        cur = node.parent();
+    }
+    false
+}
+
+fn datatable_header_label(table_el: scraper::ElementRef<'_>) -> String {
+    let mut parts = Vec::new();
+    if let Ok(th_sel) = Selector::parse("th") {
+        for th in table_el.select(&th_sel) {
+            let txt = th.text().collect::<String>().trim().to_string();
+            if !txt.is_empty() {
+                parts.push(txt);
+            }
+        }
+    }
+    // Check ancestor .ui-datatable for .ui-datatable-header or .ui-panel-title / legend
+    let mut cur = table_el.parent();
+    while let Some(node) = cur {
+        if let Some(parent_el) = scraper::ElementRef::wrap(node) {
+            if parent_el.value().classes().any(|c| c == "ui-datatable" || c == "ui-panel" || c == "ui-fieldset") {
+                if let Ok(hdr_sel) = Selector::parse(".ui-datatable-header, .ui-panel-title, legend") {
+                    for h in parent_el.select(&hdr_sel) {
+                        let txt = h.text().collect::<String>().trim().to_string();
+                        if !txt.is_empty() {
+                            parts.push(txt);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        cur = node.parent();
+    }
+    parts.join(" ")
+}
+
+fn extract_logical_tables(doc: &Html) -> Vec<LogicalTable> {
+    let Ok(table_sel) = Selector::parse("table") else {
+        return Vec::new();
+    };
+    let Ok(tbody_row_sel) = Selector::parse("tbody tr") else {
+        return Vec::new();
+    };
+    let Ok(role_row_sel) = Selector::parse("tr[role='row']") else {
+        return Vec::new();
+    };
+    let Ok(gridcell_sel) = Selector::parse("td[role='gridcell']") else {
+        return Vec::new();
+    };
+    let Ok(td_sel) = Selector::parse("td") else {
+        return Vec::new();
+    };
+
+    let mut result = Vec::new();
+    let mut pending_scroll_labels: Option<String> = None;
+
+    for table in doc.select(&table_sel) {
+        if has_ancestor_class(table, "ui-datatable-scrollable-header") {
+            let lbl = datatable_header_label(table);
+            pending_scroll_labels = Some(lbl);
+            continue;
+        }
+
+        let mut labels = datatable_header_label(table);
+        if has_ancestor_class(table, "ui-datatable-scrollable-body") {
+            if let Some(prev) = pending_scroll_labels.take() {
+                if !prev.is_empty() {
+                    labels = format!("{prev} {labels}").trim().to_string();
+                }
+            }
+        } else {
+            pending_scroll_labels = None;
+        }
+
+        let mut rows = Vec::new();
+        let row_iter: Vec<_> = {
+            let tbody_rows: Vec<_> = table.select(&tbody_row_sel).collect();
+            if tbody_rows.is_empty() {
+                table.select(&role_row_sel).collect()
+            } else {
+                tbody_rows
+            }
+        };
+
+        for tr in row_iter {
+            if tr.value().classes().any(|c| c == "ui-datatable-empty-message") {
+                continue;
+            }
+            let grid_cells: Vec<String> = tr
+                .select(&gridcell_sel)
+                .map(|td| td.text().collect::<String>().trim().to_string())
+                .collect();
+            let cells = if grid_cells.is_empty() {
+                tr.select(&td_sel)
+                    .map(|td| td.text().collect::<String>().trim().to_string())
+                    .collect()
+            } else {
+                grid_cells
+            };
+            if !cells.is_empty() {
+                rows.push(cells);
+            }
+        }
+
+        result.push(LogicalTable { labels, rows });
+    }
+
+    result
+}
+
+fn normalize_ascii_lower(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ä' | 'À' | 'Á' | 'Â' | 'Ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'î' | 'ï' | 'ì' | 'í' | 'Î' | 'Ï' => 'i',
+            'ô' | 'ö' | 'ò' | 'ó' | 'Ô' | 'Ö' => 'o',
+            'ù' | 'û' | 'ü' | 'ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+            'ç' | 'Ç' => 'c',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+fn classify_table(labels: &str, logical_idx: usize) -> Option<TableKind> {
+    let norm = normalize_ascii_lower(labels);
+    if norm.contains("apprenant") || norm.contains("etudiant") || norm.contains("participant") || norm.contains("eleve") {
+        return Some(TableKind::Students);
+    }
+    if norm.contains("intervenant") || norm.contains("enseignant") || norm.contains("professeur") || norm.contains("formateur") {
+        return Some(TableKind::Teachers);
+    }
+    if norm.contains("salle") || norm.contains("local") || norm.contains("lieu") {
+        return Some(TableKind::Rooms);
+    }
+    if norm.contains("groupe") || norm.contains("promo") {
+        return Some(TableKind::Groups);
+    }
+    if norm.contains("module") || norm.contains("cours") || norm.contains("matiere") || norm.contains("enseignement") {
+        return Some(TableKind::CourseModule);
+    }
+    if norm.contains("debut") || norm.contains("fin") || norm.contains("horaire") {
+        return Some(TableKind::ScheduleTimes);
+    }
+
+    match logical_idx {
+        0 => Some(TableKind::ScheduleTimes),
+        1 => Some(TableKind::Rooms),
+        2 => Some(TableKind::Teachers),
+        3 => Some(TableKind::Students),
+        4 => Some(TableKind::Groups),
+        5 => Some(TableKind::CourseModule),
+        _ => None,
+    }
 }
 
 /// Returns `true` when the parsed modal returned no meaningful course details.
