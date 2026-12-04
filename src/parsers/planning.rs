@@ -120,14 +120,27 @@ pub fn parse_event_details_html(event_id: &str, html: &str) -> ScheduleEventDeta
                     }
                 }
                 Some(TableKind::CourseModule) => {
-                    if let Some(c) = cells.first() {
-                        if !c.is_empty() {
-                            details.course_name = c.clone();
+                    if cells.len() >= 3 {
+                        if let Some(c) = cells.get(1) {
+                            if !c.is_empty() {
+                                details.course_name = c.clone();
+                            }
                         }
-                    }
-                    if let Some(m) = cells.get(1) {
-                        if !m.is_empty() {
-                            details.module = m.clone();
+                        if let Some(m) = cells.get(2) {
+                            if !m.is_empty() {
+                                details.module = m.clone();
+                            }
+                        }
+                    } else {
+                        if let Some(c) = cells.first() {
+                            if !c.is_empty() {
+                                details.course_name = c.clone();
+                            }
+                        }
+                        if let Some(m) = cells.get(1) {
+                            if !m.is_empty() {
+                                details.module = m.clone();
+                            }
                         }
                     }
                 }

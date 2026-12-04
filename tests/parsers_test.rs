@@ -338,3 +338,20 @@ fn extracts_event_select_targets_from_planning_script() {
         )
     );
 }
+
+#[test]
+fn parses_three_column_course_module_table() {
+    let modal_html = r#"<html><body>
+      <table><tbody><tr role="row"><td role="gridcell">lundi 30 novembre 2026 08:00</td></tr></tbody></table>
+      <table><thead><tr><th>Code</th><th>Libellé</th></tr></thead><tbody><tr role="row"><td role="gridcell">317</td><td role="gridcell">Salle 317</td></tr></tbody></table>
+      <table><thead><tr><th>Nom</th><th>Prénom</th></tr></thead><tbody><tr role="row"><td role="gridcell">DOE</td><td role="gridcell">Jane</td></tr></tbody></table>
+      <table><thead><tr><th>Nom</th><th>Prénom</th></tr></thead><tbody><tr role="row"><td role="gridcell">MARTIN</td><td role="gridcell">Lucas</td></tr></tbody></table>
+      <table><thead><tr><th>Code</th><th>Libellé</th></tr></thead><tbody><tr role="row"><td role="gridcell">G1</td><td role="gridcell">ISEN4</td></tr></tbody></table>
+      <table><thead><tr><th>Code</th><th>Cours</th><th>Module</th></tr></thead><tbody><tr role="row"><td role="gridcell">AUTO4</td><td role="gridcell">Automatique</td><td role="gridcell">Systèmes Asservis</td></tr></tbody></table>
+    </body></html>"#;
+
+    let details = parse_event_details_html("99", modal_html);
+    assert_eq!(details.students, vec!["MARTIN Lucas"]);
+    assert_eq!(details.course_name, "Automatique");
+    assert_eq!(details.module, "Systèmes Asservis");
+}
