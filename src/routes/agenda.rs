@@ -125,7 +125,7 @@ pub async fn agenda_event_handler(
         let planning_html = navigate_to_menu(&state, &token, MENU_AGENDA).await?;
         let (start, end) = resolve_schedule_bounds(query.start.as_deref(), query.end.as_deref());
         // Prime WebAurion's LazyScheduleModel on this JSF view before selecting an event.
-        let (_raw_json, updated_vs) = fetch_schedule_json_with_view_state(
+        let (raw_json, updated_vs) = fetch_schedule_json_with_view_state(
             &state,
             &token,
             &planning_html,
@@ -141,7 +141,19 @@ pub async fn agenda_event_handler(
             updated_vs.as_deref(),
         )
         .await?;
-        Ok::<ScheduleEventDetails, ApiError>(parse_event_details_html(trimmed_id, &modal_html))
+        let details = parse_event_details_html(trimmed_id, &modal_html);
+        if is_empty_event_details(&details) {
+            tracing::warn!(
+                event_id = %trimmed_id,
+                in_primed_schedule = raw_json.contains(trimmed_id),
+                raw_json_len = raw_json.len(),
+                modal_html_len = modal_html.len(),
+                has_table = modal_html.contains("<table"),
+                has_grid_row = modal_html.contains("ui-grid-row"),
+                "parsed empty schedule event details"
+            );
+        }
+        Ok::<ScheduleEventDetails, ApiError>(details)
     }
     .await;
 
