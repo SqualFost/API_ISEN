@@ -1,3 +1,4 @@
+use api_isen::aurion::schedule::extract_event_select_targets;
 use api_isen::aurion::xml::parse_partial_response;
 use api_isen::error::ApiError;
 use api_isen::models::ScheduleEventDetails;
@@ -315,4 +316,25 @@ fn generates_complete_openapi_spec() {
         .as_object()
         .expect("schemas object");
     assert!(schemas.contains_key("PersonalInformations"));
+}
+
+#[test]
+fn extracts_event_select_targets_from_planning_script() {
+    let double_quoted = r#"<script>PrimeFaces.ab({s:"form:j_idt117",e:"eventSelect",f:"form",p:"form:j_idt117",u:"form:detailEvenement form:messages"});</script>"#;
+    assert_eq!(
+        extract_event_select_targets(double_quoted),
+        (
+            Some("form:j_idt117".to_string()),
+            Some("form:detailEvenement form:messages".to_string())
+        )
+    );
+
+    let single_quoted = r#"<script>PrimeFaces.ab({s:'form:j_idt117',e:'eventSelect',f:'form',p:'form:j_idt117',u:'form:detailEvenement form:messages'});</script>"#;
+    assert_eq!(
+        extract_event_select_targets(single_quoted),
+        (
+            Some("form:j_idt117".to_string()),
+            Some("form:detailEvenement form:messages".to_string())
+        )
+    );
 }

@@ -21,6 +21,78 @@ pub fn extract_schedule_form_id(html: &str) -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
+/// Extracts a JS object string property like `u:"form:modaleDetail"` or `u:'form:modaleDetail'`.
+fn extract_js_string_prop(snippet: &str, prop: &str) -> Option<String> {
+    let bytes = snippet.as_bytes();
+    let prop_bytes = prop.as_bytes();
+    let mut i = 0;
+    while i + prop_bytes.len() < bytes.len() {
+        if &bytes[i..i + prop_bytes.len()] == prop_bytes {
+            let prev_ok = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b'{' | b',' | b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\''
+                );
+            if prev_ok {
+                let mut j = i + prop_bytes.len();
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    j += 1;
+                }
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let quote = bytes[j];
+                        let start = j + 1;
+                        if let Some(rel_end) = snippet[start..].find(quote as char) {
+                            let val = snippet[start..start + rel_end].trim();
+                            if !val.is_empty() {
+                                return Some(val.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts `(execute_target, render_target)` from the PrimeFaces `eventSelect` behavior
+/// embedded in `Planning.xhtml` (e.g. `PrimeFaces.ab({s:"...",e:"eventSelect",p:"...",u:"..."})`).
+pub fn extract_event_select_targets(html: &str) -> (Option<String>, Option<String>) {
+    let mut search_from = 0;
+    while let Some(pos) = html[search_from..].find("eventSelect") {
+        let abs = search_from + pos;
+        let win_start = abs.saturating_sub(120);
+        let win_end = (abs + 420).min(html.len());
+        let mut s = win_start;
+        while s > 0 && !html.is_char_boundary(s) {
+            s -= 1;
+        }
+        let mut e = win_end;
+        while e < html.len() && !html.is_char_boundary(e) {
+            e += 1;
+        }
+        let snippet = &html[s..e];
+        if snippet.contains("PrimeFaces.ab") || snippet.contains("u:") || snippet.contains("u\"") {
+            let p = extract_js_string_prop(snippet, "p");
+            let u = extract_js_string_prop(snippet, "u");
+            if p.is_some() || u.is_some() {
+                return (p, u);
+            }
+        }
+        search_from = abs + "eventSelect".len();
+    }
+    (None, None)
+}
+
 /// Resolves start and end epoch millisecond strings, defaulting to the current Monday–Sunday
 /// range in `Europe/Paris` (advancing Sunday to next week's Monday, matching ISEN-API behavior).
 pub fn resolve_schedule_bounds(start: Option<&str>, end: Option<&str>) -> (String, String) {
@@ -167,6 +239,9 @@ pub async fn fetch_event_modal_html(
     })?;
 
     let selected_key = format!("{form_id}_selectedEventId");
+    let (parsed_execute, parsed_render) = extract_event_select_targets(planning_html);
+    let execute_target = parsed_execute.unwrap_or_else(|| form_id.clone());
+    let render_target = parsed_render.unwrap_or_else(|| "form:modaleDetail".to_string());
     let url = planning_url(&state.config.aurion_base_url);
 
     let resp = state
@@ -178,8 +253,8 @@ pub async fn fetch_event_modal_html(
         .form(&[
             ("javax.faces.partial.ajax", "true"),
             ("javax.faces.source", form_id.as_str()),
-            ("javax.faces.partial.execute", form_id.as_str()),
-            ("javax.faces.partial.render", "form:modaleDetail"),
+            ("javax.faces.partial.execute", execute_target.as_str()),
+            ("javax.faces.partial.render", render_target.as_str()),
             ("form", "form"),
             ("javax.faces.behavior.event", "eventSelect"),
             ("javax.faces.partial.event", "eventSelect"),
@@ -200,12 +275,45 @@ pub async fn fetch_event_modal_html(
     let xml_body = resp.text().await.map_err(map_reqwest_error)?;
     let partial = parse_partial_response(&xml_body)?;
 
-    Ok(format!(
-        "<html><body>{}</body></html>",
-        partial
+    let mut chosen: Option<&str> = None;
+    for target_id in render_target.split_whitespace() {
+        if let Some(content) = partial.updates.get(target_id) {
+            if !content.trim().is_empty()
+                && (chosen.is_none() || content.len() > chosen.map_or(0, str::len))
+            {
+                chosen = Some(content.as_str());
+            }
+        }
+    }
+    if chosen.is_none() {
+        chosen = partial
             .updates
             .get("form:modaleDetail")
             .map(String::as_str)
-            .unwrap_or("")
-    ))
+            .filter(|s| !s.trim().is_empty());
+    }
+    if chosen.is_none() {
+        chosen = partial
+            .updates
+            .iter()
+            .filter(|(k, v)| !k.contains("javax.faces.ViewState") && v.contains('<'))
+            .max_by_key(|(_, v)| v.len())
+            .map(|(_, v)| v.as_str());
+    }
+
+    let fragment = chosen.unwrap_or("");
+    if fragment.trim().is_empty() {
+        let keys: Vec<&String> = partial.updates.keys().collect();
+        tracing::warn!(
+            event_id = %event_id,
+            form_id = %form_id,
+            execute_target = %execute_target,
+            render_target = %render_target,
+            update_keys = ?keys,
+            xml_len = xml_body.len(),
+            "eventSelect returned no modal HTML fragment"
+        );
+    }
+
+    Ok(format!("<html><body>{fragment}</body></html>"))
 }
