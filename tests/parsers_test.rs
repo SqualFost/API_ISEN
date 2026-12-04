@@ -249,6 +249,42 @@ fn parses_notations_class_absences_and_schedule_details() {
 }
 
 #[test]
+fn parses_scrollable_event_details_students_and_skips_empty_rows() {
+    let modal_html = r#"<html><body>
+      <table><tbody>
+        <tr role="row"><td role="gridcell">Du jeudi</td><td role="gridcell">à 10:15</td></tr>
+        <tr role="row"><td role="gridcell">Au jeudi</td><td role="gridcell">à 12:15</td></tr>
+      </tbody></table>
+      <div class="ui-datatable ui-datatable-scrollable">
+        <div class="ui-datatable-scrollable-header"><table><thead><tr><th>Code</th><th>Salle</th></tr></thead></table></div>
+        <div class="ui-datatable-scrollable-body"><table><tbody><tr role="row"><td role="gridcell">E104</td><td role="gridcell">Salle E104</td></tr></tbody></table></div>
+      </div>
+      <div class="ui-datatable">
+        <div class="ui-datatable-header">Intervenants</div>
+        <table><tbody><tr class="ui-datatable-empty-message"><td colspan="2">Aucun enregistrement</td></tr></tbody></table>
+      </div>
+      <div class="ui-datatable ui-datatable-scrollable">
+        <div class="ui-datatable-header">Apprenants</div>
+        <div class="ui-datatable-scrollable-header"><table><thead><tr><th>Nom</th><th>Prénom</th></tr></thead></table></div>
+        <div class="ui-datatable-scrollable-body"><table><tbody>
+          <tr data-ri="0"><td>MARTIN</td><td>Lucas</td></tr>
+          <tr data-ri="1"><td>SAUTRON</td><td>Matteo</td></tr>
+        </tbody></table></div>
+      </div>
+      <table><thead><tr><th>Groupe</th></tr></thead><tbody><tr role="row"><td role="gridcell">ISEN4 DEV</td></tr></tbody></table>
+      <table><thead><tr><th>Cours</th><th>Module</th></tr></thead><tbody><tr role="row"><td role="gridcell">Microservices</td><td role="gridcell">UE1</td></tr></tbody></table>
+    </body></html>"#;
+
+    let details = parse_event_details_html("42", modal_html);
+    assert_eq!(details.rooms, vec!["Salle E104"]);
+    assert!(details.teachers.is_empty());
+    assert_eq!(details.students, vec!["MARTIN Lucas", "SAUTRON Matteo"]);
+    assert_eq!(details.groups, vec!["ISEN4 DEV"]);
+    assert_eq!(details.course_name, "Microservices");
+    assert_eq!(details.module, "UE1");
+}
+
+#[test]
 fn generates_complete_openapi_spec() {
     let spec = ApiDoc::openapi();
     let json = serde_json::to_value(&spec).expect("valid openapi json");
