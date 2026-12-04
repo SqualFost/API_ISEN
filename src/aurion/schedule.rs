@@ -216,14 +216,14 @@ pub async fn fetch_schedule_json(
     Ok(raw_json)
 }
 
-/// Fetches the `form:modaleDetail` HTML fragment for a specific agenda `event_id`.
-pub async fn fetch_event_modal_html(
+/// Fetches the `form:modaleDetail` HTML fragment along with any updated `javax.faces.ViewState`.
+pub async fn fetch_event_modal_html_with_view_state(
     state: &AppState,
     token: &str,
     planning_html: &str,
     event_id: &str,
     view_state_override: Option<&str>,
-) -> Result<String, ApiError> {
+) -> Result<(String, Option<String>), ApiError> {
     if is_login_page(planning_html) {
         return Err(ApiError::SessionExpired);
     }
@@ -274,6 +274,7 @@ pub async fn fetch_event_modal_html(
 
     let xml_body = resp.text().await.map_err(map_reqwest_error)?;
     let partial = parse_partial_response(&xml_body)?;
+    let next_vs = extract_updated_view_state(&partial.updates);
 
     let mut chosen: Option<&str> = None;
     for target_id in render_target.split_whitespace() {
@@ -315,5 +316,24 @@ pub async fn fetch_event_modal_html(
         );
     }
 
-    Ok(format!("<html><body>{fragment}</body></html>"))
+    Ok((format!("<html><body>{fragment}</body></html>"), next_vs))
+}
+
+/// Fetches the `form:modaleDetail` HTML fragment for a specific agenda `event_id`.
+pub async fn fetch_event_modal_html(
+    state: &AppState,
+    token: &str,
+    planning_html: &str,
+    event_id: &str,
+    view_state_override: Option<&str>,
+) -> Result<String, ApiError> {
+    let (html, _) = fetch_event_modal_html_with_view_state(
+        state,
+        token,
+        planning_html,
+        event_id,
+        view_state_override,
+    )
+    .await?;
+    Ok(html)
 }

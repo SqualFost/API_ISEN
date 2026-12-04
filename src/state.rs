@@ -9,6 +9,8 @@ use tokio::sync::{Mutex, RwLock};
 
 pub const DEFAULT_AURION_BASE_URL: &str = "https://ent.isen-mediterranee.fr";
 pub const SIDEBAR_CACHE_TTL_SECS: u64 = 1800;
+pub const PLANNING_SESSION_TTL_SECS: u64 = 1200;
+pub const EVENT_FINGERPRINT_TTL_SECS: u64 = 21600;
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -70,6 +72,20 @@ struct CachedEntry<T> {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+pub struct PlanningSession {
+    pub planning_html: String,
+    pub view_state: String,
+    pub updated_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct EventFingerprint {
+    pub start: String,
+    pub end: String,
+    pub title: String,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: AppConfig,
@@ -78,6 +94,8 @@ pub struct AppState {
     token_locks: Arc<RwLock<HashMap<String, Arc<Mutex<()>>>>>,
     sidebar_cache: Arc<RwLock<HashMap<String, CachedEntry<String>>>>,
     response_cache: Arc<RwLock<HashMap<String, CachedEntry<Value>>>>,
+    planning_sessions: Arc<RwLock<HashMap<String, PlanningSession>>>,
+    event_fingerprints: Arc<RwLock<HashMap<String, CachedEntry<EventFingerprint>>>>,
 }
 
 impl AppState {
@@ -101,6 +119,8 @@ impl AppState {
             token_locks: Arc::new(RwLock::new(HashMap::new())),
             sidebar_cache: Arc::new(RwLock::new(HashMap::new())),
             response_cache: Arc::new(RwLock::new(HashMap::new())),
+            planning_sessions: Arc::new(RwLock::new(HashMap::new())),
+            event_fingerprints: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -178,6 +198,89 @@ impl AppState {
         guard.insert(cache_key, entry);
     }
 
+    pub async fn get_planning_session(&self, token: &str) -> Option<PlanningSession> {
+        let guard = self.planning_sessions.read().await;
+        guard.get(token).and_then(|s| {
+            if s.updated_at.elapsed() < Duration::from_secs(PLANNING_SESSION_TTL_SECS) {
+                Some(s.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    pub async fn set_planning_session(
+        &self,
+        token: &str,
+        planning_html: String,
+        view_state: String,
+    ) {
+        let mut guard = self.planning_sessions.write().await;
+        if guard.len() > 1024 {
+            let max_age = Duration::from_secs(PLANNING_SESSION_TTL_SECS);
+            guard.retain(|_, v| v.updated_at.elapsed() < max_age);
+        }
+        guard.insert(
+            token.to_string(),
+            PlanningSession {
+                planning_html,
+                view_state,
+                updated_at: Instant::now(),
+            },
+        );
+    }
+
+    pub async fn clear_planning_session(&self, token: &str) {
+        self.planning_sessions.write().await.remove(token);
+    }
+
+    pub async fn set_event_fingerprints(
+        &self,
+        token: &str,
+        events: &[crate::models::ScheduleEvent],
+    ) {
+        let expires_at = Instant::now() + Duration::from_secs(EVENT_FINGERPRINT_TTL_SECS);
+        let mut guard = self.event_fingerprints.write().await;
+        if guard.len() > 4096 {
+            let now = Instant::now();
+            guard.retain(|_, v| v.expires_at > now);
+        }
+        for ev in events {
+            let id = ev.id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            let key = format!("{token}::{id}");
+            guard.insert(
+                key,
+                CachedEntry {
+                    value: EventFingerprint {
+                        start: ev.start.clone(),
+                        end: ev.end.clone(),
+                        title: ev.title.clone(),
+                    },
+                    expires_at,
+                },
+            );
+        }
+    }
+
+    pub async fn get_event_fingerprint(
+        &self,
+        token: &str,
+        event_id: &str,
+    ) -> Option<EventFingerprint> {
+        let key = format!("{token}::{event_id}");
+        let guard = self.event_fingerprints.read().await;
+        guard.get(&key).and_then(|entry| {
+            if Instant::now() < entry.expires_at {
+                Some(entry.value.clone())
+            } else {
+                None
+            }
+        })
+    }
+
     pub async fn invalidate_token(&self, token: &str) {
         let prefix = format!("{token}::");
         self.sidebar_cache
@@ -185,6 +288,11 @@ impl AppState {
             .await
             .retain(|k, _| !k.starts_with(&prefix));
         self.response_cache
+            .write()
+            .await
+            .retain(|k, _| !k.starts_with(&prefix));
+        self.planning_sessions.write().await.remove(token);
+        self.event_fingerprints
             .write()
             .await
             .retain(|k, _| !k.starts_with(&prefix));

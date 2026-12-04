@@ -1,11 +1,12 @@
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
+use chrono::DateTime;
 use serde::Deserialize;
 
-use crate::aurion::navigate::navigate_to_menu;
+use crate::aurion::navigate::{extract_view_state, navigate_to_menu};
 use crate::aurion::schedule::{
-    fetch_event_modal_html, fetch_schedule_json, fetch_schedule_json_with_view_state,
+    fetch_event_modal_html_with_view_state, fetch_schedule_json_with_view_state,
     resolve_schedule_bounds,
 };
 use crate::aurion::MENU_AGENDA;
@@ -15,7 +16,7 @@ use crate::parsers::planning::{
     is_empty_event_details, parse_event_details_html, parse_schedule_events_json,
 };
 use crate::routes::{cached_token_fetch, extract_token};
-use crate::state::AppState;
+use crate::state::{AppState, EventFingerprint};
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -27,6 +28,26 @@ pub struct AgendaQuery {
     /// Force le rafraîchissement depuis WebAurion
     #[serde(default)]
     pub refresh: bool,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct AgendaEventQuery {
+    /// Date de début de la semaine (timestamp ms)
+    pub start: Option<String>,
+    /// Date de fin de la semaine (timestamp ms)
+    pub end: Option<String>,
+    /// Force le rafraîchissement depuis WebAurion
+    #[serde(default)]
+    pub refresh: bool,
+    /// Début exact du créneau pour ré-identifier un ID éphémère WebAurion
+    #[serde(alias = "eventStart")]
+    pub event_start: Option<String>,
+    /// Fin exacte du créneau pour ré-identifier un ID éphémère WebAurion
+    #[serde(alias = "eventEnd")]
+    pub event_end: Option<String>,
+    /// Titre du créneau pour ré-identifier un ID éphémère WebAurion
+    pub title: Option<String>,
 }
 
 #[utoipa::path(
@@ -52,7 +73,7 @@ pub async fn agenda_handler(
 
     let events = cached_token_fetch(&state, &token, &cache_key, query.refresh, || async {
         let planning_html = navigate_to_menu(&state, &token, MENU_AGENDA).await?;
-        let raw_json = fetch_schedule_json(
+        let (raw_json, updated_vs) = fetch_schedule_json_with_view_state(
             &state,
             &token,
             &planning_html,
@@ -60,7 +81,14 @@ pub async fn agenda_handler(
             Some(end.as_str()),
         )
         .await?;
-        parse_schedule_events_json(&raw_json)
+        let parsed_events = parse_schedule_events_json(&raw_json)?;
+        if let Some(vs) = updated_vs.or_else(|| extract_view_state(&planning_html)) {
+            state
+                .set_planning_session(&token, planning_html, vs)
+                .await;
+        }
+        state.set_event_fingerprints(&token, &parsed_events).await;
+        Ok(parsed_events)
     })
     .await?;
 
@@ -74,7 +102,7 @@ pub async fn agenda_handler(
     security(("ApiKeyAuth" = [])),
     params(
         ("event_id" = String, Path, description = "Identifiant de l'événement WebAurion"),
-        AgendaQuery
+        AgendaEventQuery
     ),
     responses(
         (status = 200, description = "Détails complets du créneau (salles, enseignants, étudiants, module)", body = ScheduleEventDetails),
@@ -87,7 +115,7 @@ pub async fn agenda_event_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(event_id): Path<String>,
-    Query(query): Query<AgendaQuery>,
+    Query(query): Query<AgendaEventQuery>,
 ) -> Result<Json<ScheduleEventDetails>, ApiError> {
     let token = extract_token(&headers)?;
     let trimmed_id = event_id.trim();
@@ -122,9 +150,34 @@ pub async fn agenda_event_handler(
     }
 
     let fetch_result = async {
+        // Fast path: reuse active Planning.xhtml ViewState where trimmed_id is valid.
+        if !query.refresh {
+            if let Some(session) = state.get_planning_session(&token).await {
+                if let Ok((modal_html, next_vs)) = fetch_event_modal_html_with_view_state(
+                    &state,
+                    &token,
+                    &session.planning_html,
+                    trimmed_id,
+                    Some(session.view_state.as_str()),
+                )
+                .await
+                {
+                    if let Some(vs) = next_vs {
+                        state
+                            .set_planning_session(&token, session.planning_html, vs)
+                            .await;
+                    }
+                    let details = parse_event_details_html(trimmed_id, &modal_html);
+                    if !is_empty_event_details(&details) {
+                        return Ok::<ScheduleEventDetails, ApiError>(details);
+                    }
+                }
+            }
+        }
+
+        // Recovery path: navigate to Planning, prime schedule, resolve fresh ephemeral UUID.
         let planning_html = navigate_to_menu(&state, &token, MENU_AGENDA).await?;
         let (start, end) = resolve_schedule_bounds(query.start.as_deref(), query.end.as_deref());
-        // Prime WebAurion's LazyScheduleModel on this JSF view before selecting an event.
         let (raw_json, updated_vs) = fetch_schedule_json_with_view_state(
             &state,
             &token,
@@ -133,19 +186,53 @@ pub async fn agenda_event_handler(
             Some(end.as_str()),
         )
         .await?;
-        let modal_html = fetch_event_modal_html(
+
+        let fresh_events = parse_schedule_events_json(&raw_json).unwrap_or_default();
+        if !fresh_events.is_empty() {
+            state.set_event_fingerprints(&token, &fresh_events).await;
+        }
+        if let Some(vs) = updated_vs.clone().or_else(|| extract_view_state(&planning_html)) {
+            state
+                .set_planning_session(&token, planning_html.clone(), vs)
+                .await;
+        }
+
+        let stored_fp = state.get_event_fingerprint(&token, trimmed_id).await;
+        let query_fp = match (query.event_start.as_deref(), query.event_end.as_deref()) {
+            (Some(s), Some(e)) => Some(EventFingerprint {
+                start: s.trim().to_string(),
+                end: e.trim().to_string(),
+                title: query.title.clone().unwrap_or_default(),
+            }),
+            _ => None,
+        };
+        let target_id = resolve_target_event_id(
+            trimmed_id,
+            &fresh_events,
+            query_fp.as_ref().or(stored_fp.as_ref()),
+        );
+
+        let (modal_html, next_vs) = fetch_event_modal_html_with_view_state(
             &state,
             &token,
             &planning_html,
-            trimmed_id,
+            target_id.as_str(),
             updated_vs.as_deref(),
         )
         .await?;
-        let details = parse_event_details_html(trimmed_id, &modal_html);
+        if let Some(vs) = next_vs {
+            state
+                .set_planning_session(&token, planning_html, vs)
+                .await;
+        }
+
+        let mut details = parse_event_details_html(trimmed_id, &modal_html);
+        details.id = trimmed_id.to_string();
         if is_empty_event_details(&details) {
             tracing::warn!(
                 event_id = %trimmed_id,
-                in_primed_schedule = raw_json.contains(trimmed_id),
+                resolved_id = %target_id,
+                in_primed_schedule = raw_json.contains(&target_id),
                 raw_json_len = raw_json.len(),
                 modal_html_len = modal_html.len(),
                 has_table = modal_html.contains("<table"),
@@ -172,4 +259,66 @@ pub async fn agenda_event_handler(
         }
         Err(err) => Err(err),
     }
+}
+
+fn parse_timestamp_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ms) = trimmed.parse::<i64>() {
+        return Some(ms);
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp_millis());
+    }
+    if let Ok(dt) = DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%z") {
+        return Some(dt.timestamp_millis());
+    }
+    if let Ok(dt) = DateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M%z") {
+        return Some(dt.timestamp_millis());
+    }
+    None
+}
+
+fn timestamps_match(a: &str, b: &str) -> bool {
+    if a.trim() == b.trim() {
+        return true;
+    }
+    match (parse_timestamp_ms(a), parse_timestamp_ms(b)) {
+        (Some(ma), Some(mb)) => (ma - mb).abs() < 60_000,
+        _ => {
+            let pa: String = a.trim().chars().take(16).collect();
+            let pb: String = b.trim().chars().take(16).collect();
+            !pa.is_empty() && pa == pb
+        }
+    }
+}
+
+fn resolve_target_event_id(
+    requested_id: &str,
+    fresh_events: &[ScheduleEvent],
+    fp: Option<&EventFingerprint>,
+) -> String {
+    if fresh_events.iter().any(|e| e.id == requested_id) {
+        return requested_id.to_string();
+    }
+    if let Some(fp) = fp {
+        let norm_title = fp.title.trim();
+        if !norm_title.is_empty() {
+            if let Some(found) = fresh_events.iter().find(|e| {
+                timestamps_match(&e.start, &fp.start)
+                    && timestamps_match(&e.end, &fp.end)
+                    && e.title.trim() == norm_title
+            }) {
+                return found.id.clone();
+            }
+        }
+        if let Some(found) = fresh_events.iter().find(|e| {
+            timestamps_match(&e.start, &fp.start) && timestamps_match(&e.end, &fp.end)
+        }) {
+            return found.id.clone();
+        }
+    }
+    requested_id.to_string()
 }
