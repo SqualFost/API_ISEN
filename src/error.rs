@@ -25,6 +25,9 @@ pub enum ApiError {
 
     #[error("{0}")]
     BadRequest(String),
+
+    #[error("{0}")]
+    NotFound(String),
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -37,6 +40,7 @@ impl IntoResponse for ApiError {
         let status = match &self {
             ApiError::MissingToken | ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::InvalidCredentials | ApiError::SessionExpired => StatusCode::UNAUTHORIZED,
+            ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
             ApiError::UpstreamError(_) | ApiError::ParseError(_) => StatusCode::BAD_GATEWAY,
         };

@@ -83,9 +83,7 @@ pub async fn agenda_handler(
         .await?;
         let parsed_events = parse_schedule_events_json(&raw_json)?;
         if let Some(vs) = updated_vs.or_else(|| extract_view_state(&planning_html)) {
-            state
-                .set_planning_session(&token, planning_html, vs)
-                .await;
+            state.set_planning_session(&token, planning_html, vs).await;
         }
         state.set_event_fingerprints(&token, &parsed_events).await;
         Ok(parsed_events)
@@ -191,7 +189,10 @@ pub async fn agenda_event_handler(
         if !fresh_events.is_empty() {
             state.set_event_fingerprints(&token, &fresh_events).await;
         }
-        if let Some(vs) = updated_vs.clone().or_else(|| extract_view_state(&planning_html)) {
+        if let Some(vs) = updated_vs
+            .clone()
+            .or_else(|| extract_view_state(&planning_html))
+        {
             state
                 .set_planning_session(&token, planning_html.clone(), vs)
                 .await;
@@ -221,9 +222,7 @@ pub async fn agenda_event_handler(
         )
         .await?;
         if let Some(vs) = next_vs {
-            state
-                .set_planning_session(&token, planning_html, vs)
-                .await;
+            state.set_planning_session(&token, planning_html, vs).await;
         }
 
         let mut details = parse_event_details_html(trimmed_id, &modal_html);
@@ -314,9 +313,10 @@ fn resolve_target_event_id(
                 return found.id.clone();
             }
         }
-        if let Some(found) = fresh_events.iter().find(|e| {
-            timestamps_match(&e.start, &fp.start) && timestamps_match(&e.end, &fp.end)
-        }) {
+        if let Some(found) = fresh_events
+            .iter()
+            .find(|e| timestamps_match(&e.start, &fp.start) && timestamps_match(&e.end, &fp.end))
+        {
             return found.id.clone();
         }
     }

@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use scraper::{ElementRef, Html, Node, Selector};
 
 use crate::models::{Address, PersonalInformations};
@@ -377,4 +378,271 @@ fn normalize_label(raw: &str) -> String {
         out.push(mapped);
     }
     out.trim().trim_end_matches(':').trim().to_string()
+}
+
+/// Extracts the student's profile photo `src` (inline `data:image/...` URI or WebAurion
+/// PrimeFaces dynamic/relative image URL) from `TeacherPage.xhtml`.
+pub fn extract_profile_photo_src(html: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    let img_sel = Selector::parse("img[src]").ok()?;
+    let tabpanel_sel = Selector::parse("div[role='tabpanel']").ok()?;
+    let grid_sel = Selector::parse(".div-grille-composants").ok()?;
+
+    let panels: Vec<ElementRef<'_>> = doc.select(&tabpanel_sel).collect();
+    let search_roots: Vec<ElementRef<'_>> = if panels.is_empty() {
+        vec![doc.root_element()]
+    } else {
+        panels
+    };
+
+    // Priority 1: A component grid row whose label explicitly mentions a photo/avatar/portrait
+    // and whose value column contains a valid <img>.
+    for root in &search_roots {
+        for grid in root.select(&grid_sel) {
+            if has_ancestor_with_class(grid, "div-composants-enfants") {
+                continue;
+            }
+            for row in direct_child_rows(grid) {
+                let Some((raw_label, col2)) = extract_row_parts(row) else {
+                    continue;
+                };
+                let label = normalize_label(&raw_label);
+                if label.contains("photo") || label.contains("avatar") || label.contains("portrait")
+                {
+                    if let Some(src) = first_candidate_img_src(col2, &img_sel) {
+                        return Some(src);
+                    }
+                }
+            }
+        }
+    }
+
+    // Priority 2: An <img> inside the profile tab panels that looks like a PrimeFaces dynamic
+    // image, inline data URI, or carries photo/portrait/avatar metadata.
+    for root in &search_roots {
+        for img in root.select(&img_sel) {
+            if is_ignored_img(img) {
+                continue;
+            }
+            let Some(src) = clean_img_src(img) else {
+                continue;
+            };
+            if is_strong_photo_candidate(img, &src) {
+                return Some(src);
+            }
+        }
+    }
+
+    // Priority 3: The last non-icon <img> inside the profile tab panels (WebAurion renders the
+    // student photo at the very bottom of the personal information form).
+    let mut last_panel_img: Option<String> = None;
+    for root in &search_roots {
+        for img in root.select(&img_sel) {
+            if is_ignored_img(img) {
+                continue;
+            }
+            if let Some(src) = clean_img_src(img) {
+                last_panel_img = Some(src);
+            }
+        }
+    }
+    if last_panel_img.is_some() {
+        return last_panel_img;
+    }
+
+    // Priority 4: Strong photo candidate anywhere in the main form outside chrome/sidebar/header.
+    let form_root = Selector::parse("form[id='form'], form")
+        .ok()
+        .and_then(|sel| doc.select(&sel).next())
+        .unwrap_or_else(|| doc.root_element());
+
+    for img in form_root.select(&img_sel) {
+        if is_ignored_img(img) || has_chrome_ancestor(img) {
+            continue;
+        }
+        let Some(src) = clean_img_src(img) else {
+            continue;
+        };
+        if is_strong_photo_candidate(img, &src) {
+            return Some(src);
+        }
+    }
+
+    None
+}
+
+fn first_candidate_img_src(container: ElementRef<'_>, img_sel: &Selector) -> Option<String> {
+    for img in container.select(img_sel) {
+        if is_ignored_img(img) {
+            continue;
+        }
+        if let Some(src) = clean_img_src(img) {
+            return Some(src);
+        }
+    }
+    None
+}
+
+fn clean_img_src(img: ElementRef<'_>) -> Option<String> {
+    let src = img.value().attr("src")?.trim();
+    if src.is_empty() || src == "#" {
+        return None;
+    }
+    Some(src.to_string())
+}
+
+fn is_strong_photo_candidate(img: ElementRef<'_>, src: &str) -> bool {
+    let lower_src = src.to_ascii_lowercase();
+    if lower_src.starts_with("data:image/")
+        || lower_src.contains("dynamiccontent.properties")
+        || lower_src.contains("pfdrid=")
+        || lower_src.contains("photo")
+        || lower_src.contains("portrait")
+        || lower_src.contains("avatar")
+    {
+        return true;
+    }
+
+    for attr in ["id", "class", "alt", "title"] {
+        if let Some(val) = img.value().attr(attr) {
+            let lower = val.to_ascii_lowercase();
+            if lower.contains("photo")
+                || lower.contains("portrait")
+                || lower.contains("avatar")
+                || lower.contains("trombi")
+            {
+                return true;
+            }
+        }
+    }
+
+    let mut current = img.parent();
+    for _ in 0..4 {
+        let Some(node) = current else {
+            break;
+        };
+        if let Some(el) = ElementRef::wrap(node) {
+            for attr in ["id", "class"] {
+                if let Some(val) = el.value().attr(attr) {
+                    let lower = val.to_ascii_lowercase();
+                    if lower.contains("photo")
+                        || lower.contains("portrait")
+                        || lower.contains("avatar")
+                        || lower.contains("trombi")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        current = node.parent();
+    }
+
+    false
+}
+
+fn is_ignored_img(img: ElementRef<'_>) -> bool {
+    let Some(src) = img.value().attr("src") else {
+        return true;
+    };
+    let lower_src = src.trim().to_ascii_lowercase();
+    if lower_src.is_empty() || lower_src == "#" {
+        return true;
+    }
+
+    if !lower_src.starts_with("data:image/") {
+        for bad in [
+            "spacer",
+            "ajax-loader",
+            "loading",
+            "loader",
+            "favicon",
+            "logo",
+            "flag",
+            ".svg",
+            "icon",
+        ] {
+            if lower_src.contains(bad) {
+                return true;
+            }
+        }
+    }
+
+    has_ancestor_with_class(img, "ui-tooltip") || has_ancestor_with_class(img, "div-message")
+}
+
+fn has_chrome_ancestor(el: ElementRef<'_>) -> bool {
+    let mut current = el.parent();
+    while let Some(node) = current {
+        if let Some(parent_el) = ElementRef::wrap(node) {
+            for attr in ["id", "class"] {
+                if let Some(val) = parent_el.value().attr(attr) {
+                    let lower = val.to_ascii_lowercase();
+                    if lower.contains("sidebar")
+                        || lower.contains("header")
+                        || lower.contains("entete")
+                        || lower.contains("banner")
+                        || lower.contains("navbar")
+                        || lower.contains("footer")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        current = node.parent();
+    }
+    false
+}
+
+/// Detects the image MIME type from raw magic bytes (falling back to the HTTP Content-Type header
+/// when it is an explicit `image/*` type), rejecting non-image payloads such as HTML error pages.
+pub fn detect_image_mime(bytes: &[u8], content_type: Option<&str>) -> Option<&'static str> {
+    if bytes.is_empty() {
+        return None;
+    }
+
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
+        return Some("image/bmp");
+    }
+
+    let ct = content_type?.split(';').next()?.trim().to_ascii_lowercase();
+    match ct.as_str() {
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/png" => Some("image/png"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        "image/bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+/// Decodes a `data:image/...;base64,...` URI into `(mime_type, raw_bytes)`.
+pub fn parse_data_uri(data_uri: &str) -> Option<(String, Vec<u8>)> {
+    let rest = data_uri.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?.trim();
+    if !mime.starts_with("image/") {
+        return None;
+    }
+    let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(compact)
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some((mime.to_string(), bytes))
 }

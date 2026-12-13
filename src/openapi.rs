@@ -37,6 +37,7 @@ impl Modify for SecurityAddon {
         crate::routes::notations::notations_class_handler,
         crate::routes::absences::absences_handler,
         crate::routes::personal::personal_info_handler,
+        crate::routes::personal::personal_photo_handler,
     ),
     components(
         schemas(

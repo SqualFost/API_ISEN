@@ -196,8 +196,14 @@ fn datatable_header_label(table_el: scraper::ElementRef<'_>) -> String {
     let mut cur = table_el.parent();
     while let Some(node) = cur {
         if let Some(parent_el) = scraper::ElementRef::wrap(node) {
-            if parent_el.value().classes().any(|c| c == "ui-datatable" || c == "ui-panel" || c == "ui-fieldset") {
-                if let Ok(hdr_sel) = Selector::parse(".ui-datatable-header, .ui-panel-title, legend") {
+            if parent_el
+                .value()
+                .classes()
+                .any(|c| c == "ui-datatable" || c == "ui-panel" || c == "ui-fieldset")
+            {
+                if let Ok(hdr_sel) =
+                    Selector::parse(".ui-datatable-header, .ui-panel-title, legend")
+                {
                     for h in parent_el.select(&hdr_sel) {
                         let txt = h.text().collect::<String>().trim().to_string();
                         if !txt.is_empty() {
@@ -262,7 +268,11 @@ fn extract_logical_tables(doc: &Html) -> Vec<LogicalTable> {
         };
 
         for tr in row_iter {
-            if tr.value().classes().any(|c| c == "ui-datatable-empty-message") {
+            if tr
+                .value()
+                .classes()
+                .any(|c| c == "ui-datatable-empty-message")
+            {
                 continue;
             }
             let grid_cells: Vec<String> = tr
@@ -304,10 +314,18 @@ fn normalize_ascii_lower(input: &str) -> String {
 
 fn classify_table(labels: &str, logical_idx: usize) -> Option<TableKind> {
     let norm = normalize_ascii_lower(labels);
-    if norm.contains("apprenant") || norm.contains("etudiant") || norm.contains("participant") || norm.contains("eleve") {
+    if norm.contains("apprenant")
+        || norm.contains("etudiant")
+        || norm.contains("participant")
+        || norm.contains("eleve")
+    {
         return Some(TableKind::Students);
     }
-    if norm.contains("intervenant") || norm.contains("enseignant") || norm.contains("professeur") || norm.contains("formateur") {
+    if norm.contains("intervenant")
+        || norm.contains("enseignant")
+        || norm.contains("professeur")
+        || norm.contains("formateur")
+    {
         return Some(TableKind::Teachers);
     }
     if norm.contains("salle") || norm.contains("local") || norm.contains("lieu") {
@@ -316,7 +334,11 @@ fn classify_table(labels: &str, logical_idx: usize) -> Option<TableKind> {
     if norm.contains("groupe") || norm.contains("promo") {
         return Some(TableKind::Groups);
     }
-    if norm.contains("module") || norm.contains("cours") || norm.contains("matiere") || norm.contains("enseignement") {
+    if norm.contains("module")
+        || norm.contains("cours")
+        || norm.contains("matiere")
+        || norm.contains("enseignement")
+    {
         return Some(TableKind::CourseModule);
     }
     if norm.contains("debut") || norm.contains("fin") || norm.contains("horaire") {

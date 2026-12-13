@@ -166,4 +166,6 @@ pub struct PersonalInformations {
     pub have_acknowledge_global_rules: Option<bool>,
     pub have_acknowledge_student_life_charter: Option<bool>,
     pub can_isen_use_personal_image: Option<bool>,
+    /// Photo de profil de l'étudiant encodée en data URI (`data:image/...;base64,...`)
+    pub photo: Option<String>,
 }

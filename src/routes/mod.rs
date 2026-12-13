@@ -156,6 +156,10 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/personal-informations",
             get(personal::personal_info_handler),
         )
+        .route(
+            "/v1/personal-informations/photo",
+            get(personal::personal_photo_handler),
+        )
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)

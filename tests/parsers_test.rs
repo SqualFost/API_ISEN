@@ -5,7 +5,9 @@ use api_isen::models::ScheduleEventDetails;
 use api_isen::openapi::ApiDoc;
 use api_isen::parsers::absences::parse_absences_html;
 use api_isen::parsers::notations::{parse_notations_class_html, parse_notations_html};
-use api_isen::parsers::personal::parse_personal_informations_html;
+use api_isen::parsers::personal::{
+    detect_image_mime, extract_profile_photo_src, parse_data_uri, parse_personal_informations_html,
+};
 use api_isen::parsers::planning::{
     is_empty_event_details, parse_event_details_html, parse_schedule_events_json,
 };
@@ -300,6 +302,7 @@ fn generates_complete_openapi_spec() {
         "/v1/notations/class",
         "/v1/absences",
         "/v1/personal-informations",
+        "/v1/personal-informations/photo",
     ] {
         assert!(
             paths.contains_key(expected_path),
@@ -354,4 +357,74 @@ fn parses_three_column_course_module_table() {
     assert_eq!(details.students, vec!["MARTIN Lucas"]);
     assert_eq!(details.course_name, "Automatique");
     assert_eq!(details.module, "Systèmes Asservis");
+}
+
+#[test]
+fn extracts_profile_photo_from_webaurion_variants() {
+    // 1. PrimeFaces dynamiccontent.properties inside a labeled "Photo" row (ignoring header logo)
+    let dynamic_html = r#"<!DOCTYPE html><html><body>
+      <div class="header"><img src="/resources/images/logo-isen.png" alt="ISEN" /></div>
+      <div id="form:tabPanelPrincipalFormulaireSupport">
+        <div role="tabpanel">
+          <div class="div-grille-composants">
+            <div class="ligne">
+              <div class="colonne1"><label><span class="ev_libelle">Nom :</span></label></div>
+              <div class="colonne2"><span>DUPONT</span></div>
+            </div>
+            <div class="ligne">
+              <div class="colonne1"><label><span class="ev_libelle">Photo</span></label></div>
+              <div class="colonne2">
+                <img id="form:j_idt99" src="/javax.faces.resource/dynamiccontent.properties.xhtml?ln=primefaces&amp;v=11.0&amp;pfdrid=abc123&amp;pfdrt=sc" alt="" />
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </body></html>"#;
+    assert_eq!(
+        extract_profile_photo_src(dynamic_html).as_deref(),
+        Some("/javax.faces.resource/dynamiccontent.properties.xhtml?ln=primefaces&v=11.0&pfdrid=abc123&pfdrt=sc")
+    );
+
+    // 2. Inline base64 data URI at the bottom of the second tabpanel without explicit "Photo" label
+    let data_uri_html = r#"<!DOCTYPE html><html><body>
+      <div role="tabpanel">
+        <div class="div-grille-composants">
+          <img src="/javax.faces.resource/spacer.gif" />
+          <div class="composant-photo"><img src="data:image/jpeg;base64,/9j/4AAQSkZJRg==" /></div>
+        </div>
+      </div>
+    </body></html>"#;
+    assert_eq!(
+        extract_profile_photo_src(data_uri_html).as_deref(),
+        Some("data:image/jpeg;base64,/9j/4AAQSkZJRg==")
+    );
+
+    // 3. Only header logo and spacer -> should return None
+    let no_photo_html = r#"<!DOCTYPE html><html><body>
+      <div class="header"><img src="/resources/logo.png" /></div>
+      <div role="tabpanel"><img src="/javax.faces.resource/ajax-loader.gif" /></div>
+    </body></html>"#;
+    assert_eq!(extract_profile_photo_src(no_photo_html), None);
+}
+
+#[test]
+fn detects_image_mime_and_decodes_data_uri() {
+    assert_eq!(
+        detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0], Some("application/octet-stream")),
+        Some("image/jpeg")
+    );
+    assert_eq!(
+        detect_image_mime(b"\x89PNG\r\n\x1a\n\x00\x00", None),
+        Some("image/png")
+    );
+    assert_eq!(
+        detect_image_mime(b"<!DOCTYPE html><html>login</html>", Some("text/html")),
+        None
+    );
+
+    let (mime, bytes) = parse_data_uri("data:image/jpeg;base64,/9j/4AAQ").expect("valid data uri");
+    assert_eq!(mime, "image/jpeg");
+    assert_eq!(bytes, vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+    assert!(parse_data_uri("data:text/html;base64,PGh0bWw+").is_none());
 }
