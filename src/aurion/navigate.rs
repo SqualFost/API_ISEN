@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use reqwest::header::{CONTENT_TYPE, COOKIE};
 use scraper::{ElementRef, Html, Selector};
 
@@ -6,22 +8,55 @@ use crate::aurion::{main_menu_url, map_reqwest_error};
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// Extracts the `javax.faces.ViewState` token from an HTML page.
-pub fn extract_view_state(html: &str) -> Option<String> {
-    let doc = Html::parse_document(html);
-    let sel = Selector::parse("input[name='javax.faces.ViewState']").ok()?;
-    doc.select(&sel)
+static VIEW_STATE_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("input[name='javax.faces.ViewState']").expect("valid selector")
+});
+static ANCHOR_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("a").expect("valid selector"));
+static MENUITEM_TEXT_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse(".ui-menuitem-text").expect("valid selector"));
+static SIDEBAR_ROOT_DIRECT_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("div[id='form:sidebar'] > ul.ui-menu-list").expect("valid selector")
+});
+static SIDEBAR_ROOT_DESC_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("div[id='form:sidebar'] .ui-menu-list").expect("valid selector")
+});
+static MENU_LIST_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("ul.ui-menu-list").expect("valid selector"));
+
+/// Allocation-free ASCII case-insensitive substring check.
+pub fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let needle_bytes = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle_bytes.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_bytes))
+}
+
+/// Extracts `javax.faces.ViewState` from an already-parsed HTML document.
+pub fn extract_view_state_from_doc(doc: &Html) -> Option<String> {
+    doc.select(&VIEW_STATE_SEL)
         .next()
         .and_then(|el| el.value().attr("value"))
         .map(str::to_string)
         .filter(|v| !v.is_empty())
 }
 
+/// Extracts the `javax.faces.ViewState` token from an HTML page.
+pub fn extract_view_state(html: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    extract_view_state_from_doc(&doc)
+}
+
 /// Detects whether WebAurion redirected or rendered its login page (expired session).
 pub fn is_login_page(html: &str) -> bool {
-    let lower = html.to_ascii_lowercase();
-    (lower.contains("name=\"username\"") && lower.contains("name=\"password\""))
-        || (lower.contains("action=\"/login\"") && !lower.contains("form:sidebar"))
+    (contains_ascii_case_insensitive(html, "name=\"username\"")
+        && contains_ascii_case_insensitive(html, "name=\"password\""))
+        || (contains_ascii_case_insensitive(html, "action=\"/login\"")
+            && !contains_ascii_case_insensitive(html, "form:sidebar"))
 }
 
 enum SidebarStepResult {
@@ -38,9 +73,8 @@ fn direct_menu_items<'a>(list_el: ElementRef<'a>) -> Vec<ElementRef<'a>> {
 }
 
 fn extract_onclick_menuid(item_el: ElementRef<'_>) -> Option<String> {
-    let a_sel = Selector::parse("a").ok()?;
     let onclick = item_el
-        .select(&a_sel)
+        .select(&ANCHOR_SEL)
         .next()
         .and_then(|a| a.value().attr("onclick"))?;
 
@@ -72,12 +106,11 @@ fn find_sidebar_step(
     depth: usize,
     prefix: &str,
 ) -> Option<SidebarStepResult> {
-    let text_sel = Selector::parse(".ui-menuitem-text").ok()?;
     let target = menu_path.get(depth)?.trim();
 
     for (idx, li) in direct_menu_items(root_list).into_iter().enumerate() {
         let label = li
-            .select(&text_sel)
+            .select(&MENUITEM_TEXT_SEL)
             .next()
             .map(|el| el.text().collect::<String>())
             .unwrap_or_default();
@@ -113,11 +146,6 @@ fn find_sidebar_step(
     None
 }
 
-fn find_sidebar_root<'a>(doc: &'a Html, selector_str: &str) -> Option<ElementRef<'a>> {
-    let sel = Selector::parse(selector_str).ok()?;
-    doc.select(&sel).next()
-}
-
 async fn resolve_sidebar_menu_id(
     state: &AppState,
     token: &str,
@@ -133,9 +161,11 @@ async fn resolve_sidebar_menu_id(
     for _attempt in 0..5 {
         let step_result = {
             let doc = Html::parse_document(&current_sidebar_html);
-            let root = find_sidebar_root(&doc, "div[id='form:sidebar'] > ul.ui-menu-list")
-                .or_else(|| find_sidebar_root(&doc, "div[id='form:sidebar'] .ui-menu-list"))
-                .or_else(|| find_sidebar_root(&doc, "ul.ui-menu-list"))
+            let root = doc
+                .select(&SIDEBAR_ROOT_DIRECT_SEL)
+                .next()
+                .or_else(|| doc.select(&SIDEBAR_ROOT_DESC_SEL).next())
+                .or_else(|| doc.select(&MENU_LIST_SEL).next())
                 .ok_or_else(|| {
                     ApiError::ParseError("barre latérale WebAurion introuvable".to_string())
                 })?;
@@ -171,10 +201,12 @@ async fn resolve_sidebar_menu_id(
                 let xml_body = resp.text().await.map_err(map_reqwest_error)?;
                 let partial = parse_partial_response(&xml_body)?;
 
-                if let Some(new_vs) = partial.updates.get("j_id1:javax.faces.ViewState:0") {
-                    if !new_vs.is_empty() {
-                        current_view_state = new_vs.clone();
-                    }
+                if let Some((_, new_vs)) = partial
+                    .updates
+                    .iter()
+                    .find(|(k, v)| k.contains("javax.faces.ViewState") && !v.trim().is_empty())
+                {
+                    current_view_state = new_vs.trim().to_string();
                 }
                 if let Some(updated_sidebar) = partial.updates.get("form:sidebar") {
                     current_sidebar_html = format!("<html><body>{updated_sidebar}</body></html>");
@@ -231,7 +263,6 @@ async fn post_sidebar_navigation(
         %status,
         %final_url,
         body_len = body.len(),
-        has_view_state = extract_view_state(&body).is_some(),
         "sidebar navigation response"
     );
 
@@ -280,6 +311,31 @@ async fn fetch_main_menu(state: &AppState, token: &str) -> Result<(String, Strin
     Ok((home_html, view_state))
 }
 
+/// Validates whether a WebAurion `JSESSIONID` token is currently active.
+/// Uses the in-memory verified-session cache first, falling back to a single
+/// mutex-serialized `MainMenuPage.xhtml` check on cache miss.
+pub async fn verify_session(state: &AppState, token: &str) -> Result<(), ApiError> {
+    if state.is_token_verified(token).await {
+        return Ok(());
+    }
+    let lock = state.token_lock(token).await;
+    let _guard = lock.lock().await;
+    if state.is_token_verified(token).await {
+        return Ok(());
+    }
+    match fetch_main_menu(state, token).await {
+        Ok(_) => {
+            state.mark_token_verified(token).await;
+            Ok(())
+        }
+        Err(ApiError::SessionExpired) => {
+            state.invalidate_token(token).await;
+            Err(ApiError::SessionExpired)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Navigates via WebAurion's JSF sidebar menu to the requested page and returns its HTML.
 /// Caches discovered `form:sidebar_menuid` values per token so repeat navigations save
 /// submenu expansion AJAX round-trips.
@@ -292,13 +348,16 @@ pub async fn navigate_to_menu(
     let (mut home_html, mut view_state) = fetch_main_menu(state, token).await?;
 
     if let Some(cached_id) = state.get_cached_sidebar_id(token, &menu_key).await {
-        if let Ok((candidate_page, final_url)) =
-            post_sidebar_navigation(state, token, &view_state, &cached_id).await
-        {
-            if !final_url.contains("MainMenuPage") && extract_view_state(&candidate_page).is_some()
-            {
-                return Ok(candidate_page);
+        match post_sidebar_navigation(state, token, &view_state, &cached_id).await {
+            Ok((candidate_page, final_url)) => {
+                if !final_url.contains("MainMenuPage")
+                    && extract_view_state(&candidate_page).is_some()
+                {
+                    return Ok(candidate_page);
+                }
             }
+            Err(ApiError::SessionExpired) => return Err(ApiError::SessionExpired),
+            Err(_) => {}
         }
         state.invalidate_sidebar_id(token, &menu_key).await;
         (home_html, view_state) = fetch_main_menu(state, token).await?;

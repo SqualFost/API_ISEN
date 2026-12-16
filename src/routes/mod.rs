@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
@@ -50,14 +50,28 @@ pub async fn health() -> Json<HealthBody> {
     })
 }
 
+pub fn is_valid_token_format(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 256
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
 pub fn extract_token(headers: &HeaderMap) -> Result<String, ApiError> {
-    let raw = headers
+    let val = headers
         .get("Token")
         .or_else(|| headers.get("token"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
         .ok_or(ApiError::MissingToken)?;
+
+    let raw = val.to_str().map_err(|_| ApiError::InvalidToken)?.trim();
+
+    if raw.is_empty() {
+        return Err(ApiError::MissingToken);
+    }
+    if !is_valid_token_format(raw) {
+        return Err(ApiError::InvalidToken);
+    }
 
     Ok(raw.to_string())
 }
@@ -79,7 +93,7 @@ where
     let cache_key = format!("{token}::{cache_suffix}");
     if !refresh {
         if let Some(cached) = state.get_cached_response(&cache_key).await {
-            if let Ok(parsed) = serde_json::from_value::<T>(cached) {
+            if let Ok(parsed) = T::deserialize(&*cached) {
                 return Ok(parsed);
             }
         }
@@ -90,7 +104,7 @@ where
 
     if !refresh {
         if let Some(cached) = state.get_cached_response(&cache_key).await {
-            if let Ok(parsed) = serde_json::from_value::<T>(cached) {
+            if let Ok(parsed) = T::deserialize(&*cached) {
                 return Ok(parsed);
             }
         }
@@ -98,6 +112,7 @@ where
 
     match fetcher().await {
         Ok(data) => {
+            state.mark_token_verified(token).await;
             if let Ok(json_val) = serde_json::to_value(&data) {
                 state.set_cached_response(cache_key, json_val).await;
             }
@@ -112,8 +127,21 @@ where
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let parsed_origins: Vec<HeaderValue> = state
+        .config
+        .allowed_origins
+        .iter()
+        .filter_map(|o| HeaderValue::from_str(o).ok())
+        .collect();
+
+    let allow_origin = if parsed_origins.is_empty() {
+        AllowOrigin::any()
+    } else {
+        AllowOrigin::list(parsed_origins)
+    };
+
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(allow_origin)
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([
             "Token"
@@ -141,6 +169,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(SwaggerUi::new("/swagger").url("/api-docs/openapi.json", ApiDoc::openapi()))
         .route("/health", get(health))
         .route("/v1/token", post(auth::login_handler))
+        .route("/v1/session", get(auth::session_handler))
+        .route("/v1/logout", post(auth::logout_handler))
         .route("/v1/agenda", get(agenda::agenda_handler))
         .route(
             "/v1/agenda/event/{event_id}",

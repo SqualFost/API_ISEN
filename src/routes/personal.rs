@@ -11,21 +11,41 @@ use crate::aurion::MENU_SELF_INFO;
 use crate::error::{ApiError, ErrorBody};
 use crate::models::PersonalInformations;
 use crate::parsers::personal::{
-    detect_image_mime, extract_profile_photo_src, parse_data_uri, parse_personal_informations_html,
+    detect_image_mime, parse_data_uri, parse_personal_informations_with_photo,
 };
 use crate::routes::{cached_token_fetch, extract_token, RefreshQuery};
 use crate::state::AppState;
 
-fn resolve_photo_url(base_url: &str, src: &str) -> (String, bool) {
+const MAX_PHOTO_BYTES: usize = 5 * 1024 * 1024;
+
+/// Resolves a profile image `src` strictly against `base_url` and rejects any cross-origin
+/// or scheme-relative URL to prevent SSRF and `JSESSIONID` cookie exfiltration.
+pub fn resolve_photo_url(base_url: &str, src: &str) -> Option<String> {
     let trimmed = src.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let same_origin = trimmed.starts_with(base_url);
-        return (trimmed.to_string(), same_origin);
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return None;
     }
-    if trimmed.starts_with('/') {
-        return (format!("{base_url}{trimmed}"), true);
+
+    let base = reqwest::Url::parse(base_url).ok()?;
+    let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        reqwest::Url::parse(trimmed).ok()?
+    } else if trimmed.starts_with('/') {
+        base.join(trimmed).ok()?
+    } else {
+        let faces_base = format!("{}/faces/", base_url.trim_end_matches('/'));
+        reqwest::Url::parse(&faces_base).ok()?.join(trimmed).ok()?
+    };
+
+    let same_origin = candidate.scheme() == base.scheme()
+        && candidate.host_str() == base.host_str()
+        && candidate.port_or_known_default() == base.port_or_known_default();
+
+    if !same_origin {
+        tracing::warn!(candidate_host = ?candidate.host_str(), "rejected cross-origin profile photo src");
+        return None;
     }
-    (format!("{base_url}/faces/{trimmed}"), true)
+
+    Some(candidate.into())
 }
 
 async fn fetch_profile_photo_data_uri(state: &AppState, token: &str, src: &str) -> Option<String> {
@@ -38,16 +58,14 @@ async fn fetch_profile_photo_data_uri(state: &AppState, token: &str, src: &str) 
         return None;
     }
 
-    let (photo_url, send_cookie) = resolve_photo_url(&state.config.aurion_base_url, trimmed);
-    let mut req = state
-        .http_client
+    let photo_url = resolve_photo_url(&state.config.aurion_base_url, trimmed)?;
+    let req = state
+        .photo_client
         .get(&photo_url)
-        .header(ACCEPT, "image/*,*/*;q=0.8");
-    if send_cookie {
-        req = req.header(COOKIE, format!("JSESSIONID={token}"));
-    }
+        .header(ACCEPT, "image/*,*/*;q=0.8")
+        .header(COOKIE, format!("JSESSIONID={token}"));
 
-    let resp = match req.send().await {
+    let mut resp = match req.send().await {
         Ok(r) => r,
         Err(err) => {
             tracing::warn!(%err, "failed to fetch WebAurion profile photo");
@@ -60,19 +78,37 @@ async fn fetch_profile_photo_data_uri(state: &AppState, token: &str, src: &str) 
         return None;
     }
 
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_PHOTO_BYTES as u64)
+    {
+        tracing::warn!("WebAurion profile photo exceeded 5 MiB content-length");
+        return None;
+    }
+
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::warn!(%err, "failed to read WebAurion profile photo bytes");
-            return None;
+    let mut bytes = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > MAX_PHOTO_BYTES {
+                    tracing::warn!("WebAurion profile photo exceeded 5 MiB stream cap");
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                tracing::warn!(%err, "failed to read WebAurion profile photo bytes");
+                return None;
+            }
         }
-    };
+    }
 
     let Some(mime) = detect_image_mime(&bytes, content_type.as_deref()) else {
         tracing::warn!(
@@ -94,13 +130,13 @@ async fn fetch_personal_info(
 ) -> Result<PersonalInformations, ApiError> {
     cached_token_fetch(state, token, "personal_info", refresh, || async {
         let page_html = navigate_to_menu(state, token, MENU_SELF_INFO).await?;
-        let mut info = parse_personal_informations_html(&page_html);
+        let (mut info, photo_src) = parse_personal_informations_with_photo(&page_html);
 
-        match extract_profile_photo_src(&page_html) {
-            Some(photo_src) => {
-                let preview: String = photo_src.chars().take(96).collect();
+        match photo_src {
+            Some(src) => {
+                let preview: String = src.chars().take(96).collect();
                 tracing::debug!(photo_src_preview = %preview, "found profile photo candidate in TeacherPage");
-                info.photo = fetch_profile_photo_data_uri(state, token, &photo_src).await;
+                info.photo = fetch_profile_photo_data_uri(state, token, &src).await;
             }
             None => {
                 tracing::debug!("no profile photo <img> candidate found in TeacherPage HTML");

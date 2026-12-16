@@ -296,6 +296,8 @@ fn generates_complete_openapi_spec() {
     for expected_path in [
         "/health",
         "/v1/token",
+        "/v1/session",
+        "/v1/logout",
         "/v1/agenda",
         "/v1/agenda/event/{event_id}",
         "/v1/notations",
@@ -427,4 +429,97 @@ fn detects_image_mime_and_decodes_data_uri() {
     assert_eq!(mime, "image/jpeg");
     assert_eq!(bytes, vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
     assert!(parse_data_uri("data:text/html;base64,PGh0bWw+").is_none());
+}
+
+#[test]
+fn handles_primefaces_xml_errors_and_html_login_pages() {
+    let view_expired_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<partial-response>
+  <error>
+    <error-name>class javax.faces.application.ViewExpiredException</error-name>
+    <error-message><![CDATA[viewId:/faces/Planning.xhtml - View could not be restored.]]></error-message>
+  </error>
+</partial-response>"#;
+    let err = parse_partial_response(view_expired_xml).expect_err("ViewExpired -> SessionExpired");
+    assert!(matches!(err, ApiError::SessionExpired));
+
+    let generic_error_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<partial-response>
+  <error>
+    <error-name>java.lang.IllegalStateException</error-name>
+    <error-message>Backend DB pool error</error-message>
+  </error>
+</partial-response>"#;
+    let err =
+        parse_partial_response(generic_error_xml).expect_err("generic error -> UpstreamError");
+    assert!(matches!(err, ApiError::UpstreamError(_)));
+
+    let login_html = r#"<!DOCTYPE html><html><body>
+      <form action="/login" method="post">
+        <input name="username" /><input type="password" name="password" />
+      </form>
+    </body></html>"#;
+    let err = parse_partial_response(login_html).expect_err("HTML login -> SessionExpired");
+    assert!(matches!(err, ApiError::SessionExpired));
+}
+
+#[test]
+fn formats_accented_postal_codes_and_blocks_ssrf_and_cookie_injection() {
+    use api_isen::parsers::personal::format_postal_code_city;
+    use api_isen::routes::extract_token;
+    use api_isen::routes::personal::resolve_photo_url;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    assert_eq!(format_postal_code_city("88000ÉPINAL"), "88000 ÉPINAL");
+    assert_eq!(format_postal_code_city("83000TOULON"), "83000 TOULON");
+
+    let base = "https://ent.isen-mediterranee.fr";
+    assert_eq!(
+        resolve_photo_url(base, "/javax.faces.resource/dynamiccontent.properties.xhtml?pfdrid=1"),
+        Some("https://ent.isen-mediterranee.fr/javax.faces.resource/dynamiccontent.properties.xhtml?pfdrid=1".to_string())
+    );
+    assert_eq!(
+        resolve_photo_url(base, "photo.xhtml?id=42"),
+        Some("https://ent.isen-mediterranee.fr/faces/photo.xhtml?id=42".to_string())
+    );
+    // Reject subdomain spoofing, SSRF internal targets, and protocol-relative URLs
+    assert_eq!(
+        resolve_photo_url(
+            base,
+            "https://ent.isen-mediterranee.fr.attacker.tld/leak.jpg"
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_photo_url(base, "http://169.254.169.254/latest/meta-data/"),
+        None
+    );
+    assert_eq!(resolve_photo_url(base, "//attacker.tld/img.png"), None);
+
+    // Token header validation
+    let empty_headers = HeaderMap::new();
+    assert!(matches!(
+        extract_token(&empty_headers),
+        Err(ApiError::MissingToken)
+    ));
+
+    let mut valid_headers = HeaderMap::new();
+    valid_headers.insert(
+        "Token",
+        HeaderValue::from_static("9A8B7C6D5E4F.worker-node_1:0"),
+    );
+    assert_eq!(
+        extract_token(&valid_headers).expect("valid JSESSIONID"),
+        "9A8B7C6D5E4F.worker-node_1:0"
+    );
+
+    let mut injected_headers = HeaderMap::new();
+    injected_headers.insert(
+        "Token",
+        HeaderValue::from_static("abc123; Admin=true; Path=/"),
+    );
+    assert!(matches!(
+        extract_token(&injected_headers),
+        Err(ApiError::InvalidToken)
+    ));
 }

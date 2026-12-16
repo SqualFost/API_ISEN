@@ -1,8 +1,30 @@
+use std::sync::LazyLock;
+
 use scraper::{Html, Selector};
 use serde::Deserialize;
 
 use crate::error::ApiError;
 use crate::models::{ScheduleEvent, ScheduleEventDetails};
+
+static GRID_ROW_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("div.ui-grid-row").expect("valid selector"));
+static DIV_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("div").expect("valid selector"));
+static TH_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("th").expect("valid selector"));
+static HEADER_TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(".ui-datatable-header, .ui-panel-title, legend").expect("valid selector")
+});
+static TABLE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("table").expect("valid selector"));
+static TBODY_ROW_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("tbody tr").expect("valid selector"));
+static ROLE_ROW_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("tr[role='row']").expect("valid selector"));
+static GRIDCELL_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("td[role='gridcell']").expect("valid selector"));
+static TD_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("td").expect("valid selector"));
 
 #[derive(Deserialize)]
 struct EventsWrapper {
@@ -36,32 +58,26 @@ pub fn parse_event_details_html(event_id: &str, html: &str) -> ScheduleEventDeta
 
     let doc = Html::parse_document(html);
 
-    if let Ok(grid_row_sel) = Selector::parse("div.ui-grid-row") {
-        let Ok(div_sel) = Selector::parse("div") else {
-            return details;
-        };
+    for (i, row) in doc.select(&GRID_ROW_SEL).enumerate() {
+        let value = row
+            .select(&DIV_SEL)
+            .last()
+            .map(|d| d.text().collect::<String>().trim().to_string())
+            .unwrap_or_default();
 
-        for (i, row) in doc.select(&grid_row_sel).enumerate() {
-            let value = row
-                .select(&div_sel)
-                .last()
-                .map(|d| d.text().collect::<String>().trim().to_string())
-                .unwrap_or_default();
-
-            match i {
-                0 => details.status = value,
-                1 => details.subject = value,
-                2 => details.r#type = value,
-                3 => details.description = value,
-                4 => {
-                    details.is_paper = match value.to_ascii_lowercase().as_str() {
-                        "oui" => Some(true),
-                        "non" => Some(false),
-                        _ => None,
-                    };
-                }
-                _ => {}
+        match i {
+            0 => details.status = value,
+            1 => details.subject = value,
+            2 => details.r#type = value,
+            3 => details.description = value,
+            4 => {
+                details.is_paper = match value.to_ascii_lowercase().as_str() {
+                    "oui" => Some(true),
+                    "non" => Some(false),
+                    _ => None,
+                };
             }
+            _ => {}
         }
     }
 
@@ -184,12 +200,10 @@ fn has_ancestor_class(el: scraper::ElementRef<'_>, class_name: &str) -> bool {
 
 fn datatable_header_label(table_el: scraper::ElementRef<'_>) -> String {
     let mut parts = Vec::new();
-    if let Ok(th_sel) = Selector::parse("th") {
-        for th in table_el.select(&th_sel) {
-            let txt = th.text().collect::<String>().trim().to_string();
-            if !txt.is_empty() {
-                parts.push(txt);
-            }
+    for th in table_el.select(&TH_SEL) {
+        let txt = th.text().collect::<String>().trim().to_string();
+        if !txt.is_empty() {
+            parts.push(txt);
         }
     }
     // Check ancestor .ui-datatable for .ui-datatable-header or .ui-panel-title / legend
@@ -201,14 +215,10 @@ fn datatable_header_label(table_el: scraper::ElementRef<'_>) -> String {
                 .classes()
                 .any(|c| c == "ui-datatable" || c == "ui-panel" || c == "ui-fieldset")
             {
-                if let Ok(hdr_sel) =
-                    Selector::parse(".ui-datatable-header, .ui-panel-title, legend")
-                {
-                    for h in parent_el.select(&hdr_sel) {
-                        let txt = h.text().collect::<String>().trim().to_string();
-                        if !txt.is_empty() {
-                            parts.push(txt);
-                        }
+                for h in parent_el.select(&HEADER_TITLE_SEL) {
+                    let txt = h.text().collect::<String>().trim().to_string();
+                    if !txt.is_empty() {
+                        parts.push(txt);
                     }
                 }
                 break;
@@ -220,26 +230,10 @@ fn datatable_header_label(table_el: scraper::ElementRef<'_>) -> String {
 }
 
 fn extract_logical_tables(doc: &Html) -> Vec<LogicalTable> {
-    let Ok(table_sel) = Selector::parse("table") else {
-        return Vec::new();
-    };
-    let Ok(tbody_row_sel) = Selector::parse("tbody tr") else {
-        return Vec::new();
-    };
-    let Ok(role_row_sel) = Selector::parse("tr[role='row']") else {
-        return Vec::new();
-    };
-    let Ok(gridcell_sel) = Selector::parse("td[role='gridcell']") else {
-        return Vec::new();
-    };
-    let Ok(td_sel) = Selector::parse("td") else {
-        return Vec::new();
-    };
-
     let mut result = Vec::new();
     let mut pending_scroll_labels: Option<String> = None;
 
-    for table in doc.select(&table_sel) {
+    for table in doc.select(&TABLE_SEL) {
         if has_ancestor_class(table, "ui-datatable-scrollable-header") {
             let lbl = datatable_header_label(table);
             pending_scroll_labels = Some(lbl);
@@ -259,9 +253,9 @@ fn extract_logical_tables(doc: &Html) -> Vec<LogicalTable> {
 
         let mut rows = Vec::new();
         let row_iter: Vec<_> = {
-            let tbody_rows: Vec<_> = table.select(&tbody_row_sel).collect();
+            let tbody_rows: Vec<_> = table.select(&TBODY_ROW_SEL).collect();
             if tbody_rows.is_empty() {
-                table.select(&role_row_sel).collect()
+                table.select(&ROLE_ROW_SEL).collect()
             } else {
                 tbody_rows
             }
@@ -276,11 +270,11 @@ fn extract_logical_tables(doc: &Html) -> Vec<LogicalTable> {
                 continue;
             }
             let grid_cells: Vec<String> = tr
-                .select(&gridcell_sel)
+                .select(&GRIDCELL_SEL)
                 .map(|td| td.text().collect::<String>().trim().to_string())
                 .collect();
             let cells = if grid_cells.is_empty() {
-                tr.select(&td_sel)
+                tr.select(&TD_SEL)
                     .map(|td| td.text().collect::<String>().trim().to_string())
                     .collect()
             } else {

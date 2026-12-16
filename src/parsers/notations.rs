@@ -1,21 +1,22 @@
+use std::sync::LazyLock;
+
 use scraper::{Html, Selector};
 
 use crate::models::{Notation, NotationClass};
 
+static ROW_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("tr[role='row']").expect("valid selector"));
+static CELL_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("td[role='gridcell']").expect("valid selector"));
+
 /// Parses PrimeFaces table HTML from `LearnerNotationListPage.xhtml` into student grades.
 pub fn parse_notations_html(html: &str) -> Vec<Notation> {
     let doc = Html::parse_document(html);
-    let Ok(row_sel) = Selector::parse("tr[role='row']") else {
-        return Vec::new();
-    };
-    let Ok(cell_sel) = Selector::parse("td[role='gridcell']") else {
-        return Vec::new();
-    };
 
     let mut list = Vec::new();
-    for row in doc.select(&row_sel) {
+    for row in doc.select(&ROW_SEL) {
         let cells: Vec<String> = row
-            .select(&cell_sel)
+            .select(&CELL_SEL)
             .map(|c| c.text().collect::<String>().trim().to_string())
             .collect();
 
@@ -63,17 +64,11 @@ pub fn parse_notations_html(html: &str) -> Vec<Notation> {
 /// plus both `average`/`min`/`max` and `noteAverage`/`noteMin`/`noteMax` for compatibility.
 pub fn parse_notations_class_html(html: &str) -> Vec<NotationClass> {
     let doc = Html::parse_document(html);
-    let Ok(row_sel) = Selector::parse("tr[role='row']") else {
-        return Vec::new();
-    };
-    let Ok(cell_sel) = Selector::parse("td[role='gridcell']") else {
-        return Vec::new();
-    };
 
     let mut list = Vec::new();
-    for row in doc.select(&row_sel) {
+    for row in doc.select(&ROW_SEL) {
         let cells: Vec<String> = row
-            .select(&cell_sel)
+            .select(&CELL_SEL)
             .map(|c| c.text().collect::<String>().trim().to_string())
             .collect();
 

@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use reqwest::header::{CONTENT_TYPE, COOKIE};
 use scraper::{Html, Selector};
 
@@ -6,6 +8,9 @@ use crate::aurion::navigate::{extract_view_state, is_login_page};
 use crate::aurion::xml::parse_partial_response;
 use crate::error::ApiError;
 use crate::state::AppState;
+
+static DATATABLE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("div.ui-datatable[id]").expect("valid selector"));
 
 /// Executes a PrimeFaces AJAX table/panel request using the ViewState from `current_page_html`
 /// and returns the wrapped HTML table fragment.
@@ -80,16 +85,18 @@ fn wrap_fragment_as_html(fragment: &str) -> String {
 /// `form:j_idt193` widget ID varies.
 pub fn detect_datatable_id(page_html: &str, fallback_id: &str) -> String {
     let doc = Html::parse_document(page_html);
-    if let Ok(sel) = Selector::parse("div.ui-datatable[id]") {
-        for el in doc.select(&sel) {
-            if let Some(id) = el.value().attr("id") {
-                if id == fallback_id || id.starts_with("form:") {
-                    return id.to_string();
-                }
+    let mut first_form_id: Option<String> = None;
+    for el in doc.select(&DATATABLE_SEL) {
+        if let Some(id) = el.value().attr("id") {
+            if id == fallback_id {
+                return id.to_string();
+            }
+            if first_form_id.is_none() && id.starts_with("form:") {
+                first_form_id = Some(id.to_string());
             }
         }
     }
-    fallback_id.to_string()
+    first_form_id.unwrap_or_else(|| fallback_id.to_string())
 }
 
 pub fn notations_form_fields() -> Vec<(&'static str, &'static str)> {

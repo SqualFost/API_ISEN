@@ -1,16 +1,46 @@
+use std::sync::LazyLock;
+
 use base64::Engine as _;
 use scraper::{ElementRef, Html, Node, Selector};
 
 use crate::models::{Address, PersonalInformations};
 
+static TABPANEL_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("div[role='tabpanel']").expect("valid selector"));
+static GRID_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse(".div-grille-composants").expect("valid selector"));
+static CHILD_GRID_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(".div-composants-enfants .div-grille-composants").expect("valid selector")
+});
+static LABEL_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("label span.ev_libelle, span.ev_libelle").expect("valid selector")
+});
+static IMG_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("img[src]").expect("valid selector"));
+static FORM_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("form[id='form'], form").expect("valid selector"));
+
+/// Parses `TeacherPage.xhtml` once to extract both structured `PersonalInformations` and the
+/// raw profile photo `src` candidate without building the HTML DOM twice.
+pub fn parse_personal_informations_with_photo(
+    html: &str,
+) -> (PersonalInformations, Option<String>) {
+    let doc = Html::parse_document(html);
+    let info = parse_personal_informations_doc(&doc);
+    let photo_src = extract_profile_photo_src_from_doc(&doc);
+    (info, photo_src)
+}
+
 /// Parses WebAurion `TeacherPage.xhtml` (both "Informations générales" and "Complément" panels)
 /// using label-driven DOM selectors rather than positional cell indices.
 pub fn parse_personal_informations_html(html: &str) -> PersonalInformations {
     let doc = Html::parse_document(html);
-    let mut info = PersonalInformations::default();
+    parse_personal_informations_doc(&doc)
+}
 
-    let tabpanel_sel = Selector::parse("div[role='tabpanel']").expect("valid selector");
-    let panels: Vec<ElementRef<'_>> = doc.select(&tabpanel_sel).collect();
+fn parse_personal_informations_doc(doc: &Html) -> PersonalInformations {
+    let mut info = PersonalInformations::default();
+    let panels: Vec<ElementRef<'_>> = doc.select(&TABPANEL_SEL).collect();
 
     if panels.is_empty() {
         parse_grid_panel(doc.root_element(), &mut info);
@@ -25,11 +55,7 @@ pub fn parse_personal_informations_html(html: &str) -> PersonalInformations {
 }
 
 fn parse_grid_panel(container: ElementRef<'_>, info: &mut PersonalInformations) {
-    let Ok(grid_sel) = Selector::parse(".div-grille-composants") else {
-        return;
-    };
-
-    for grid in container.select(&grid_sel) {
+    for grid in container.select(&GRID_SEL) {
         // Only handle top-level component grids directly (nested .div-composants-enfants grids
         // are parsed explicitly when reading compound address/contact widgets).
         if has_ancestor_with_class(grid, "div-composants-enfants") {
@@ -185,12 +211,8 @@ fn matches_multi_contact_label(label: &str) -> bool {
 
 fn parse_nested_address(col2: ElementRef<'_>) -> Address {
     let mut addr = Address::default();
-    let Ok(child_grid_sel) = Selector::parse(".div-composants-enfants .div-grille-composants")
-    else {
-        return addr;
-    };
 
-    if let Some(child_grid) = col2.select(&child_grid_sel).next() {
+    if let Some(child_grid) = col2.select(&CHILD_GRID_SEL).next() {
         for row in direct_child_rows(child_grid) {
             let Some((raw_label, sub_col2)) = extract_row_parts(row) else {
                 continue;
@@ -215,12 +237,8 @@ fn parse_nested_address(col2: ElementRef<'_>) -> Address {
 
 fn parse_nested_multi_values(col2: ElementRef<'_>) -> Vec<String> {
     let mut values = Vec::new();
-    let Ok(child_grid_sel) = Selector::parse(".div-composants-enfants .div-grille-composants")
-    else {
-        return values;
-    };
 
-    for child_grid in col2.select(&child_grid_sel) {
+    for child_grid in col2.select(&CHILD_GRID_SEL) {
         for row in direct_child_rows(child_grid) {
             if let Some((_, sub_col2)) = extract_row_parts(row) {
                 let text = clean_element_text(sub_col2);
@@ -262,9 +280,8 @@ fn extract_row_parts<'a>(row: ElementRef<'a>) -> Option<(String, ElementRef<'a>)
 
     let col1 = col1?;
     let col2 = col2?;
-    let label_sel = Selector::parse("label span.ev_libelle, span.ev_libelle").ok()?;
     let label = col1
-        .select(&label_sel)
+        .select(&LABEL_SEL)
         .next()
         .map(clean_element_text)
         .unwrap_or_else(|| clean_element_text(col1));
@@ -328,7 +345,10 @@ pub fn format_postal_code_city(raw: &str) -> String {
     let bytes = trimmed.as_bytes();
     if bytes.len() > 5
         && bytes[..5].iter().all(|b| b.is_ascii_digit())
-        && bytes[5].is_ascii_alphabetic()
+        && trimmed
+            .get(5..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(char::is_alphabetic)
     {
         return format!("{} {}", &trimmed[..5], &trimmed[5..]);
     }
@@ -384,11 +404,11 @@ fn normalize_label(raw: &str) -> String {
 /// PrimeFaces dynamic/relative image URL) from `TeacherPage.xhtml`.
 pub fn extract_profile_photo_src(html: &str) -> Option<String> {
     let doc = Html::parse_document(html);
-    let img_sel = Selector::parse("img[src]").ok()?;
-    let tabpanel_sel = Selector::parse("div[role='tabpanel']").ok()?;
-    let grid_sel = Selector::parse(".div-grille-composants").ok()?;
+    extract_profile_photo_src_from_doc(&doc)
+}
 
-    let panels: Vec<ElementRef<'_>> = doc.select(&tabpanel_sel).collect();
+fn extract_profile_photo_src_from_doc(doc: &Html) -> Option<String> {
+    let panels: Vec<ElementRef<'_>> = doc.select(&TABPANEL_SEL).collect();
     let search_roots: Vec<ElementRef<'_>> = if panels.is_empty() {
         vec![doc.root_element()]
     } else {
@@ -398,7 +418,7 @@ pub fn extract_profile_photo_src(html: &str) -> Option<String> {
     // Priority 1: A component grid row whose label explicitly mentions a photo/avatar/portrait
     // and whose value column contains a valid <img>.
     for root in &search_roots {
-        for grid in root.select(&grid_sel) {
+        for grid in root.select(&GRID_SEL) {
             if has_ancestor_with_class(grid, "div-composants-enfants") {
                 continue;
             }
@@ -409,7 +429,7 @@ pub fn extract_profile_photo_src(html: &str) -> Option<String> {
                 let label = normalize_label(&raw_label);
                 if label.contains("photo") || label.contains("avatar") || label.contains("portrait")
                 {
-                    if let Some(src) = first_candidate_img_src(col2, &img_sel) {
+                    if let Some(src) = first_candidate_img_src(col2, &IMG_SEL) {
                         return Some(src);
                     }
                 }
@@ -420,7 +440,7 @@ pub fn extract_profile_photo_src(html: &str) -> Option<String> {
     // Priority 2: An <img> inside the profile tab panels that looks like a PrimeFaces dynamic
     // image, inline data URI, or carries photo/portrait/avatar metadata.
     for root in &search_roots {
-        for img in root.select(&img_sel) {
+        for img in root.select(&IMG_SEL) {
             if is_ignored_img(img) {
                 continue;
             }
@@ -437,7 +457,7 @@ pub fn extract_profile_photo_src(html: &str) -> Option<String> {
     // student photo at the very bottom of the personal information form).
     let mut last_panel_img: Option<String> = None;
     for root in &search_roots {
-        for img in root.select(&img_sel) {
+        for img in root.select(&IMG_SEL) {
             if is_ignored_img(img) {
                 continue;
             }
@@ -451,12 +471,12 @@ pub fn extract_profile_photo_src(html: &str) -> Option<String> {
     }
 
     // Priority 4: Strong photo candidate anywhere in the main form outside chrome/sidebar/header.
-    let form_root = Selector::parse("form[id='form'], form")
-        .ok()
-        .and_then(|sel| doc.select(&sel).next())
+    let form_root = doc
+        .select(&FORM_SEL)
+        .next()
         .unwrap_or_else(|| doc.root_element());
 
-    for img in form_root.select(&img_sel) {
+    for img in form_root.select(&IMG_SEL) {
         if is_ignored_img(img) || has_chrome_ancestor(img) {
             continue;
         }

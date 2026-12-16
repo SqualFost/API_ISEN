@@ -4,9 +4,9 @@ use axum::Json;
 use chrono::DateTime;
 use serde::Deserialize;
 
-use crate::aurion::navigate::{extract_view_state, navigate_to_menu};
+use crate::aurion::navigate::navigate_to_menu;
 use crate::aurion::schedule::{
-    fetch_event_modal_html_with_view_state, fetch_schedule_json_with_view_state,
+    extract_planning_metadata, fetch_event_modal_with_session, fetch_schedule_json_with_metadata,
     resolve_schedule_bounds,
 };
 use crate::aurion::MENU_AGENDA;
@@ -73,18 +73,19 @@ pub async fn agenda_handler(
 
     let events = cached_token_fetch(&state, &token, &cache_key, query.refresh, || async {
         let planning_html = navigate_to_menu(&state, &token, MENU_AGENDA).await?;
-        let (raw_json, updated_vs) = fetch_schedule_json_with_view_state(
+        let meta = extract_planning_metadata(&planning_html)?;
+        let (raw_json, updated_vs) = fetch_schedule_json_with_metadata(
             &state,
             &token,
-            &planning_html,
+            &meta,
             Some(start.as_str()),
             Some(end.as_str()),
         )
         .await?;
         let parsed_events = parse_schedule_events_json(&raw_json)?;
-        if let Some(vs) = updated_vs.or_else(|| extract_view_state(&planning_html)) {
-            state.set_planning_session(&token, planning_html, vs).await;
-        }
+        state
+            .set_planning_session(&token, meta.into_session(updated_vs))
+            .await;
         state.set_event_fingerprints(&token, &parsed_events).await;
         Ok(parsed_events)
     })
@@ -122,11 +123,16 @@ pub async fn agenda_event_handler(
             "identifiant d'événement manquant".to_string(),
         ));
     }
+    if trimmed_id.len() > 128 {
+        return Err(ApiError::BadRequest(
+            "identifiant d'événement invalide".to_string(),
+        ));
+    }
     let cache_key = format!("{token}::agenda_event::{trimmed_id}");
 
     if !query.refresh {
         if let Some(cached) = state.get_cached_response(&cache_key).await {
-            if let Ok(parsed) = serde_json::from_value::<ScheduleEventDetails>(cached) {
+            if let Ok(parsed) = ScheduleEventDetails::deserialize(&*cached) {
                 if !is_empty_event_details(&parsed) {
                     return Ok(Json(parsed));
                 }
@@ -139,7 +145,7 @@ pub async fn agenda_event_handler(
 
     if !query.refresh {
         if let Some(cached) = state.get_cached_response(&cache_key).await {
-            if let Ok(parsed) = serde_json::from_value::<ScheduleEventDetails>(cached) {
+            if let Ok(parsed) = ScheduleEventDetails::deserialize(&*cached) {
                 if !is_empty_event_details(&parsed) {
                     return Ok(Json(parsed));
                 }
@@ -148,22 +154,14 @@ pub async fn agenda_event_handler(
     }
 
     let fetch_result = async {
-        // Fast path: reuse active Planning.xhtml ViewState where trimmed_id is valid.
+        // Fast path: reuse active lightweight PlanningSession where trimmed_id is valid.
         if !query.refresh {
             if let Some(session) = state.get_planning_session(&token).await {
-                if let Ok((modal_html, next_vs)) = fetch_event_modal_html_with_view_state(
-                    &state,
-                    &token,
-                    &session.planning_html,
-                    trimmed_id,
-                    Some(session.view_state.as_str()),
-                )
-                .await
+                if let Ok((modal_html, next_vs)) =
+                    fetch_event_modal_with_session(&state, &token, &session, trimmed_id, None).await
                 {
                     if let Some(vs) = next_vs {
-                        state
-                            .set_planning_session(&token, session.planning_html, vs)
-                            .await;
+                        state.update_planning_view_state(&token, vs).await;
                     }
                     let details = parse_event_details_html(trimmed_id, &modal_html);
                     if !is_empty_event_details(&details) {
@@ -175,11 +173,12 @@ pub async fn agenda_event_handler(
 
         // Recovery path: navigate to Planning, prime schedule, resolve fresh ephemeral UUID.
         let planning_html = navigate_to_menu(&state, &token, MENU_AGENDA).await?;
+        let meta = extract_planning_metadata(&planning_html)?;
         let (start, end) = resolve_schedule_bounds(query.start.as_deref(), query.end.as_deref());
-        let (raw_json, updated_vs) = fetch_schedule_json_with_view_state(
+        let (raw_json, updated_vs) = fetch_schedule_json_with_metadata(
             &state,
             &token,
-            &planning_html,
+            &meta,
             Some(start.as_str()),
             Some(end.as_str()),
         )
@@ -189,14 +188,8 @@ pub async fn agenda_event_handler(
         if !fresh_events.is_empty() {
             state.set_event_fingerprints(&token, &fresh_events).await;
         }
-        if let Some(vs) = updated_vs
-            .clone()
-            .or_else(|| extract_view_state(&planning_html))
-        {
-            state
-                .set_planning_session(&token, planning_html.clone(), vs)
-                .await;
-        }
+        let session = meta.into_session(updated_vs.clone());
+        state.set_planning_session(&token, session.clone()).await;
 
         let stored_fp = state.get_event_fingerprint(&token, trimmed_id).await;
         let query_fp = match (query.event_start.as_deref(), query.event_end.as_deref()) {
@@ -213,16 +206,16 @@ pub async fn agenda_event_handler(
             query_fp.as_ref().or(stored_fp.as_ref()),
         );
 
-        let (modal_html, next_vs) = fetch_event_modal_html_with_view_state(
+        let (modal_html, next_vs) = fetch_event_modal_with_session(
             &state,
             &token,
-            &planning_html,
+            &session,
             target_id.as_str(),
             updated_vs.as_deref(),
         )
         .await?;
         if let Some(vs) = next_vs {
-            state.set_planning_session(&token, planning_html, vs).await;
+            state.update_planning_view_state(&token, vs).await;
         }
 
         let mut details = parse_event_details_html(trimmed_id, &modal_html);
@@ -245,6 +238,7 @@ pub async fn agenda_event_handler(
 
     match fetch_result {
         Ok(details) => {
+            state.mark_token_verified(&token).await;
             if !is_empty_event_details(&details) {
                 if let Ok(json_val) = serde_json::to_value(&details) {
                     state.set_cached_response(cache_key, json_val).await;

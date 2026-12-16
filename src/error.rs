@@ -5,14 +5,20 @@ use serde::Serialize;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
-    #[error("missing token header")]
+    #[error("jeton d'authentification manquant")]
     MissingToken,
+
+    #[error("jeton d'authentification invalide")]
+    InvalidToken,
 
     #[error("login ou mot de passe invalide")]
     InvalidCredentials,
 
     #[error("session expirée ou invalide")]
     SessionExpired,
+
+    #[error("trop de tentatives de connexion, réessayez dans quelques minutes")]
+    TooManyRequests,
 
     #[error("délai d'attente dépassé lors de la connexion à WebAurion")]
     UpstreamTimeout,
@@ -37,18 +43,38 @@ pub struct ErrorBody {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = match &self {
-            ApiError::MissingToken | ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
-            ApiError::InvalidCredentials | ApiError::SessionExpired => StatusCode::UNAUTHORIZED,
-            ApiError::NotFound(_) => StatusCode::NOT_FOUND,
-            ApiError::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
-            ApiError::UpstreamError(_) | ApiError::ParseError(_) => StatusCode::BAD_GATEWAY,
+        let (status, client_message) = match &self {
+            ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
+            ApiError::MissingToken
+            | ApiError::InvalidToken
+            | ApiError::InvalidCredentials
+            | ApiError::SessionExpired => (StatusCode::UNAUTHORIZED, self.to_string()),
+            ApiError::TooManyRequests => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
+            ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
+            ApiError::UpstreamTimeout => {
+                tracing::warn!(error = %self, "upstream WebAurion request timed out");
+                (StatusCode::GATEWAY_TIMEOUT, self.to_string())
+            }
+            ApiError::UpstreamError(internal) => {
+                tracing::warn!(details = %internal, "upstream WebAurion error");
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "erreur temporaire de communication avec WebAurion".to_string(),
+                )
+            }
+            ApiError::ParseError(internal) => {
+                tracing::warn!(details = %internal, "WebAurion HTML/XML parse error");
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "réponse inattendue reçue du serveur WebAurion".to_string(),
+                )
+            }
         };
 
         (
             status,
             Json(ErrorBody {
-                error: self.to_string(),
+                error: client_message,
             }),
         )
             .into_response()

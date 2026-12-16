@@ -23,7 +23,13 @@ pub async fn login(
         .await
         .map_err(map_reqwest_error)?;
 
-    if response.status() != StatusCode::FOUND {
+    let status = response.status();
+    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(ApiError::UpstreamError(format!(
+            "WebAurion /login a répondu HTTP {status}"
+        )));
+    }
+    if status != StatusCode::FOUND {
         return Err(ApiError::InvalidCredentials);
     }
 

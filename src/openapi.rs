@@ -4,7 +4,7 @@ use utoipa::{Modify, OpenApi};
 use crate::error::ErrorBody;
 use crate::models::{
     Absence, Address, BacInfo, LastDiploma, LoginRequest, Notation, NotationClass, Parent,
-    PersonalInformations, ScheduleEvent, ScheduleEventDetails,
+    PersonalInformations, ScheduleEvent, ScheduleEventDetails, SessionStatus,
 };
 use crate::routes::HealthBody;
 
@@ -31,6 +31,8 @@ impl Modify for SecurityAddon {
     paths(
         crate::routes::health,
         crate::routes::auth::login_handler,
+        crate::routes::auth::session_handler,
+        crate::routes::auth::logout_handler,
         crate::routes::agenda::agenda_handler,
         crate::routes::agenda::agenda_event_handler,
         crate::routes::notations::notations_handler,
@@ -44,6 +46,7 @@ impl Modify for SecurityAddon {
             HealthBody,
             ErrorBody,
             LoginRequest,
+            SessionStatus,
             ScheduleEvent,
             ScheduleEventDetails,
             Notation,

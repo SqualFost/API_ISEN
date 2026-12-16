@@ -11,6 +11,16 @@ pub const DEFAULT_AURION_BASE_URL: &str = "https://ent.isen-mediterranee.fr";
 pub const SIDEBAR_CACHE_TTL_SECS: u64 = 1800;
 pub const PLANNING_SESSION_TTL_SECS: u64 = 1200;
 pub const EVENT_FINGERPRINT_TTL_SECS: u64 = 21600;
+pub const LOGIN_RATE_LIMIT_MAX: u32 = 15;
+pub const LOGIN_RATE_LIMIT_WINDOW_SECS: u64 = 300;
+
+const MAX_TOKEN_LOCKS: usize = 2048;
+const MAX_SIDEBAR_CACHE_ENTRIES: usize = 2048;
+const MAX_RESPONSE_CACHE_ENTRIES: usize = 2048;
+const MAX_PLANNING_SESSIONS: usize = 1024;
+const MAX_EVENT_FINGERPRINTS: usize = 4096;
+const MAX_VERIFIED_SESSIONS: usize = 2048;
+const MAX_LOGIN_IP_BUCKETS: usize = 2048;
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -19,6 +29,7 @@ pub struct AppConfig {
     pub aurion_base_url: String,
     pub cache_ttl: Duration,
     pub http_timeout: Duration,
+    pub allowed_origins: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -29,6 +40,7 @@ impl Default for AppConfig {
             aurion_base_url: DEFAULT_AURION_BASE_URL.to_string(),
             cache_ttl: Duration::from_secs(120),
             http_timeout: Duration::from_secs(30),
+            allowed_origins: Vec::new(),
         }
     }
 }
@@ -62,6 +74,14 @@ impl AppConfig {
                 cfg.http_timeout = Duration::from_secs(secs.max(5));
             }
         }
+        if let Ok(origins) = std::env::var("ALLOWED_ORIGINS") {
+            cfg.allowed_origins = origins
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*")
+                .map(str::to_string)
+                .collect();
+        }
         cfg
     }
 }
@@ -72,9 +92,29 @@ struct CachedEntry<T> {
     expires_at: Instant,
 }
 
+fn enforce_cached_map_cap<T>(map: &mut HashMap<String, CachedEntry<T>>, max_cap: usize) {
+    if map.len() < max_cap {
+        return;
+    }
+    let now = Instant::now();
+    map.retain(|_, v| v.expires_at > now);
+    while map.len() >= max_cap {
+        let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, v)| v.expires_at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest_key);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PlanningSession {
-    pub planning_html: String,
+    pub form_id: String,
+    pub execute_target: String,
+    pub render_target: String,
     pub view_state: String,
     pub updated_at: Instant,
 }
@@ -86,27 +126,43 @@ pub struct EventFingerprint {
     pub title: String,
 }
 
+type TokenLockEntry = (Arc<Mutex<()>>, Instant);
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: AppConfig,
     pub http_client: Client,
     pub login_client: Client,
-    token_locks: Arc<RwLock<HashMap<String, Arc<Mutex<()>>>>>,
+    pub photo_client: Client,
+    token_locks: Arc<RwLock<HashMap<String, TokenLockEntry>>>,
     sidebar_cache: Arc<RwLock<HashMap<String, CachedEntry<String>>>>,
-    response_cache: Arc<RwLock<HashMap<String, CachedEntry<Value>>>>,
+    response_cache: Arc<RwLock<HashMap<String, CachedEntry<Arc<Value>>>>>,
     planning_sessions: Arc<RwLock<HashMap<String, PlanningSession>>>,
     event_fingerprints: Arc<RwLock<HashMap<String, CachedEntry<EventFingerprint>>>>,
+    verified_sessions: Arc<RwLock<HashMap<String, CachedEntry<()>>>>,
+    login_attempts: Arc<RwLock<HashMap<String, (u32, Instant)>>>,
 }
 
 impl AppState {
     pub fn new(config: AppConfig) -> Result<Self, reqwest::Error> {
+        let connect_timeout = Duration::from_secs(10).min(config.http_timeout);
+
         let http_client = Client::builder()
+            .connect_timeout(connect_timeout)
             .timeout(config.http_timeout)
             .pool_idle_timeout(Duration::from_secs(60))
             .user_agent("Mozilla/5.0 (compatible; API-ISEN-Rust/0.1)")
             .build()?;
 
         let login_client = Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(config.http_timeout)
+            .redirect(Policy::none())
+            .user_agent("Mozilla/5.0 (compatible; API-ISEN-Rust/0.1)")
+            .build()?;
+
+        let photo_client = Client::builder()
+            .connect_timeout(connect_timeout)
             .timeout(config.http_timeout)
             .redirect(Policy::none())
             .user_agent("Mozilla/5.0 (compatible; API-ISEN-Rust/0.1)")
@@ -116,25 +172,105 @@ impl AppState {
             config,
             http_client,
             login_client,
+            photo_client,
             token_locks: Arc::new(RwLock::new(HashMap::new())),
             sidebar_cache: Arc::new(RwLock::new(HashMap::new())),
             response_cache: Arc::new(RwLock::new(HashMap::new())),
             planning_sessions: Arc::new(RwLock::new(HashMap::new())),
             event_fingerprints: Arc::new(RwLock::new(HashMap::new())),
+            verified_sessions: Arc::new(RwLock::new(HashMap::new())),
+            login_attempts: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
     /// Returns a per-token async mutex so WebAurion JSF requests for the same
     /// JSESSIONID execute serially without causing PrimeFaces ViewState collisions.
     pub async fn token_lock(&self, token: &str) -> Arc<Mutex<()>> {
-        if let Some(lock) = self.token_locks.read().await.get(token).cloned() {
-            return lock;
+        {
+            let guard = self.token_locks.read().await;
+            if let Some((lock, last_used)) = guard.get(token) {
+                if last_used.elapsed() < Duration::from_secs(60) {
+                    return lock.clone();
+                }
+            }
         }
+
+        let now = Instant::now();
         let mut locks = self.token_locks.write().await;
-        locks
-            .entry(token.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        if let Some((lock, last_used)) = locks.get_mut(token) {
+            *last_used = now;
+            return lock.clone();
+        }
+
+        if locks.len() >= MAX_TOKEN_LOCKS {
+            let max_idle = Duration::from_secs(SIDEBAR_CACHE_TTL_SECS);
+            locks.retain(|_, (lock, last_used)| {
+                Arc::strong_count(lock) > 1 || last_used.elapsed() < max_idle
+            });
+            while locks.len() >= MAX_TOKEN_LOCKS {
+                let Some(oldest_idle_key) = locks
+                    .iter()
+                    .filter(|(_, (lock, _))| Arc::strong_count(lock) == 1)
+                    .min_by_key(|(_, (_, last_used))| *last_used)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                locks.remove(&oldest_idle_key);
+            }
+        }
+
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(token.to_string(), (lock.clone(), now));
+        lock
+    }
+
+    pub async fn check_login_rate_limit(&self, ip: &str) -> bool {
+        let now = Instant::now();
+        let window = Duration::from_secs(LOGIN_RATE_LIMIT_WINDOW_SECS);
+        let mut guard = self.login_attempts.write().await;
+
+        if !guard.contains_key(ip) && guard.len() >= MAX_LOGIN_IP_BUCKETS {
+            guard.retain(|_, (_, expires_at)| *expires_at > now);
+            while guard.len() >= MAX_LOGIN_IP_BUCKETS {
+                let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (_, expires_at))| *expires_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.remove(&oldest_key);
+            }
+        }
+
+        let entry = guard.entry(ip.to_string()).or_insert((0, now + window));
+        if now >= entry.1 {
+            *entry = (1, now + window);
+            return true;
+        }
+        entry.0 = entry.0.saturating_add(1);
+        entry.0 <= LOGIN_RATE_LIMIT_MAX
+    }
+
+    pub async fn is_token_verified(&self, token: &str) -> bool {
+        let guard = self.verified_sessions.read().await;
+        guard
+            .get(token)
+            .is_some_and(|entry| Instant::now() < entry.expires_at)
+    }
+
+    pub async fn mark_token_verified(&self, token: &str) {
+        let ttl = self.config.cache_ttl.max(Duration::from_secs(120));
+        let mut guard = self.verified_sessions.write().await;
+        enforce_cached_map_cap(&mut guard, MAX_VERIFIED_SESSIONS);
+        guard.insert(
+            token.to_string(),
+            CachedEntry {
+                value: (),
+                expires_at: Instant::now() + ttl,
+            },
+        );
     }
 
     pub async fn get_cached_sidebar_id(&self, token: &str, menu_key: &str) -> Option<String> {
@@ -156,10 +292,7 @@ impl AppState {
             expires_at: Instant::now() + Duration::from_secs(SIDEBAR_CACHE_TTL_SECS),
         };
         let mut guard = self.sidebar_cache.write().await;
-        if guard.len() > 2048 {
-            let now = Instant::now();
-            guard.retain(|_, v| v.expires_at > now);
-        }
+        enforce_cached_map_cap(&mut guard, MAX_SIDEBAR_CACHE_ENTRIES);
         guard.insert(key, entry);
     }
 
@@ -168,7 +301,7 @@ impl AppState {
         self.sidebar_cache.write().await.remove(&key);
     }
 
-    pub async fn get_cached_response(&self, cache_key: &str) -> Option<Value> {
+    pub async fn get_cached_response(&self, cache_key: &str) -> Option<Arc<Value>> {
         if self.config.cache_ttl.is_zero() {
             return None;
         }
@@ -187,14 +320,11 @@ impl AppState {
             return;
         }
         let entry = CachedEntry {
-            value,
+            value: Arc::new(value),
             expires_at: Instant::now() + self.config.cache_ttl,
         };
         let mut guard = self.response_cache.write().await;
-        if guard.len() > 2048 {
-            let now = Instant::now();
-            guard.retain(|_, v| v.expires_at > now);
-        }
+        enforce_cached_map_cap(&mut guard, MAX_RESPONSE_CACHE_ENTRIES);
         guard.insert(cache_key, entry);
     }
 
@@ -209,25 +339,32 @@ impl AppState {
         })
     }
 
-    pub async fn set_planning_session(
-        &self,
-        token: &str,
-        planning_html: String,
-        view_state: String,
-    ) {
+    pub async fn set_planning_session(&self, token: &str, mut session: PlanningSession) {
+        session.updated_at = Instant::now();
         let mut guard = self.planning_sessions.write().await;
-        if guard.len() > 1024 {
+        if !guard.contains_key(token) && guard.len() >= MAX_PLANNING_SESSIONS {
             let max_age = Duration::from_secs(PLANNING_SESSION_TTL_SECS);
             guard.retain(|_, v| v.updated_at.elapsed() < max_age);
+            while guard.len() >= MAX_PLANNING_SESSIONS {
+                let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.remove(&oldest_key);
+            }
         }
-        guard.insert(
-            token.to_string(),
-            PlanningSession {
-                planning_html,
-                view_state,
-                updated_at: Instant::now(),
-            },
-        );
+        guard.insert(token.to_string(), session);
+    }
+
+    pub async fn update_planning_view_state(&self, token: &str, view_state: String) {
+        let mut guard = self.planning_sessions.write().await;
+        if let Some(existing) = guard.get_mut(token) {
+            existing.view_state = view_state;
+            existing.updated_at = Instant::now();
+        }
     }
 
     pub async fn clear_planning_session(&self, token: &str) {
@@ -241,16 +378,15 @@ impl AppState {
     ) {
         let expires_at = Instant::now() + Duration::from_secs(EVENT_FINGERPRINT_TTL_SECS);
         let mut guard = self.event_fingerprints.write().await;
-        if guard.len() > 4096 {
-            let now = Instant::now();
-            guard.retain(|_, v| v.expires_at > now);
-        }
         for ev in events {
             let id = ev.id.trim();
             if id.is_empty() {
                 continue;
             }
             let key = format!("{token}::{id}");
+            if !guard.contains_key(&key) {
+                enforce_cached_map_cap(&mut guard, MAX_EVENT_FINGERPRINTS);
+            }
             guard.insert(
                 key,
                 CachedEntry {
@@ -283,6 +419,7 @@ impl AppState {
 
     pub async fn invalidate_token(&self, token: &str) {
         let prefix = format!("{token}::");
+        self.verified_sessions.write().await.remove(token);
         self.sidebar_cache
             .write()
             .await
@@ -296,5 +433,11 @@ impl AppState {
             .write()
             .await
             .retain(|k, _| !k.starts_with(&prefix));
+        let mut locks = self.token_locks.write().await;
+        if let Some((lock, _)) = locks.get(token) {
+            if Arc::strong_count(lock) == 1 {
+                locks.remove(token);
+            }
+        }
     }
 }
