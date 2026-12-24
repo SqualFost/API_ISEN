@@ -1,6 +1,6 @@
 # API_ISEN (Rust)
 
-API REST asynchrone en **Rust** (`axum` + `reqwest` + `scraper` + `quick-xml`) pour scraper l'ENT WebAurion de l'**ISEN Méditerranée** (`https://ent.isen-mediterranee.fr/`).
+API REST asynchrone en **Rust** (`axum` + `reqwest` + `scraper` + `quick-xml`) pour scraper l'ENT WebAurion de l'**ISEN Méditerranée** (`https://ent.isen-mediterranee.fr/`), utilisée par l'application web [ENT ISEN Méditerranée](https://ent-isen.vercel.app/) ([`ENT_ISEN`](https://github.com/SqualFost/ENT_ISEN)).
 
 ## Améliorations par rapport à l'API Go d'origine (`AYDEV-FR/ISEN-API`)
 - **Profil complet sans décalage** : parsing DOM par libellés (`.ev_libelle` dans `TeacherPage.xhtml`) sur **Informations générales** et **Complément** en un seul aller-retour (tous les champs Bac, spécialités, lycée, dernier diplôme, parents, droit à l'image, 4 adresses, multi-téléphones/emails parents et **photo de profil**).
