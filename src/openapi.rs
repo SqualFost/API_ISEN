@@ -25,7 +25,6 @@ impl Modify for SecurityAddon {
 #[openapi(
     info(
         title = "API ISEN (WebAurion Rust)",
-        version = "0.1.0",
         description = "API REST haute performance en Rust (Axum) pour l'ENT WebAurion d'ISEN Méditerranée : authentification, agenda, notes, absences et informations personnelles."
     ),
     paths(
