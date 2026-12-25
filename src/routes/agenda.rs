@@ -7,7 +7,7 @@ use serde::Deserialize;
 use crate::aurion::navigate::navigate_to_menu;
 use crate::aurion::schedule::{
     extract_planning_metadata, fetch_event_modal_with_session, fetch_schedule_json_with_metadata,
-    resolve_schedule_bounds,
+    resolve_schedule_bounds, PlanningMetadata,
 };
 use crate::aurion::MENU_AGENDA;
 use crate::error::{ApiError, ErrorBody};
@@ -72,6 +72,43 @@ pub async fn agenda_handler(
     let cache_key = format!("agenda::{start}::{end}");
 
     let events = cached_token_fetch(&state, &token, &cache_key, query.refresh, || async {
+        // Fast path: reuse an active PlanningSession to query another week directly
+        // without re-navigating through the JSF sidebar.
+        if !query.refresh {
+            if let Some(session) = state.get_planning_session(&token).await {
+                let meta = PlanningMetadata {
+                    view_state: session.view_state,
+                    form_id: session.form_id,
+                    execute_target: session.execute_target,
+                    render_target: session.render_target,
+                };
+                match fetch_schedule_json_with_metadata(
+                    &state,
+                    &token,
+                    &meta,
+                    Some(start.as_str()),
+                    Some(end.as_str()),
+                )
+                .await
+                {
+                    Ok((raw_json, updated_vs)) => {
+                        if let Ok(parsed_events) = parse_schedule_events_json(&raw_json) {
+                            state
+                                .set_planning_session(&token, meta.into_session(updated_vs))
+                                .await;
+                            state.set_event_fingerprints(&token, &parsed_events).await;
+                            return Ok(parsed_events);
+                        }
+                    }
+                    Err(ApiError::SessionExpired) => return Err(ApiError::SessionExpired),
+                    Err(err) => {
+                        tracing::debug!(error = %err, "planning session fast path failed, re-navigating");
+                    }
+                }
+                state.clear_planning_session(&token).await;
+            }
+        }
+
         let planning_html = navigate_to_menu(&state, &token, MENU_AGENDA).await?;
         let meta = extract_planning_metadata(&planning_html)?;
         let (raw_json, updated_vs) = fetch_schedule_json_with_metadata(

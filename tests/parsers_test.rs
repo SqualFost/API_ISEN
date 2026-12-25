@@ -1,3 +1,4 @@
+use api_isen::aurion::navigate::extract_sidebar_command_id;
 use api_isen::aurion::schedule::extract_event_select_targets;
 use api_isen::aurion::xml::parse_partial_response;
 use api_isen::error::ApiError;
@@ -522,4 +523,18 @@ fn formats_accented_postal_codes_and_blocks_ssrf_and_cookie_injection() {
         extract_token(&injected_headers),
         Err(ApiError::InvalidToken)
     ));
+}
+
+#[test]
+fn extracts_sidebar_command_id_from_webaurion_pages() {
+    let absences_script = r#"<script>chargerSousMenu = function() {PrimeFaces.ab({s:"form:j_idt45",f:"form",p:"form:j_idt45",u:"form:sidebar",pa:arguments[0]});}</script>"#;
+    assert_eq!(extract_sidebar_command_id(absences_script), "form:j_idt45");
+
+    let main_menu_script = r#"<script>chargerSousMenu = function() {PrimeFaces.ab({s:'form:j_idt52',f:'form',p:'form:j_idt52',u:'form:sidebar'});}</script>"#;
+    assert_eq!(extract_sidebar_command_id(main_menu_script), "form:j_idt52");
+
+    assert_eq!(
+        extract_sidebar_command_id("<html><body>no sidebar script</body></html>"),
+        "form:j_idt52"
+    );
 }
